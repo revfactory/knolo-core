@@ -1093,6 +1093,13 @@ test('hub credentials are local, restrictive, and offline', async () => {
   );
 });
 
+async function smallPack(text) {
+  const core = await import(
+    pathToFileURL(path.resolve(process.cwd(), '../core/dist/index.js')).href
+  );
+  return Buffer.from(await core.buildPack([{ id: 'note.md', text }]));
+}
+
 test('hub publish uses Bearer auth for Hub calls and never sends the token to Blob', async () => {
   const { runHubLogin, runHubPublish } = await import(
     pathToFileURL(path.resolve(process.cwd(), 'bin/registry/commands.mjs')).href
@@ -1106,7 +1113,7 @@ test('hub publish uses Bearer auth for Hub calls and never sends the token to Bl
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PublishToken012345678901234567890';
-  const bytes = Buffer.from('tiny knolo artifact');
+  const bytes = await smallPack('tiny knolo artifact');
   const packPath = path.join(cwd, 'tiny.knolo');
   writeFileSync(packPath, bytes);
   const digest = createHash('sha256').update(bytes).digest('hex');
@@ -1236,7 +1243,7 @@ test('hub publish refuses private Blob upload URLs before sending bytes', async 
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PrivateToken012345678901234567890';
-  const bytes = Buffer.from('private blob must fail');
+  const bytes = await smallPack('private blob must fail');
   writeFileSync(path.join(cwd, 'private.knolo'), bytes);
   const digest = createHash('sha256').update(bytes).digest('hex');
   const pathname = `sha256/${digest}.knolo`;
@@ -1303,7 +1310,7 @@ test('hub publish --private uses a private Blob host and omits the stored URL', 
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PrivatePublishToken012345678901234';
-  const bytes = Buffer.from('private knolo artifact');
+  const bytes = await smallPack('private knolo artifact');
   writeFileSync(path.join(cwd, 'tiny.knolo'), bytes);
   const digest = createHash('sha256').update(bytes).digest('hex');
   const pathname = `sha256/${digest}.knolo`;
@@ -1418,7 +1425,7 @@ test('hub publish --private can complete a reused private artifact without a Blo
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PrivateReuseToken0123456789012345';
-  const bytes = Buffer.from('reused private artifact');
+  const bytes = await smallPack('reused private artifact');
   writeFileSync(path.join(cwd, 'tiny.knolo'), bytes);
   const digest = createHash('sha256').update(bytes).digest('hex');
   const pathname = `sha256/${digest}.knolo`;
@@ -1504,7 +1511,7 @@ test('hub publish --private prints the plan limit and writes nothing', async () 
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PlanLimitToken012345678901234567';
-  writeFileSync(path.join(cwd, 'tiny.knolo'), Buffer.from('plan limit'));
+  writeFileSync(path.join(cwd, 'tiny.knolo'), await smallPack('plan limit'));
   const before = readdirSync(cwd).sort();
   await runHubLogin(['--token', token], { env, homeDir, print: () => {} });
   await assert.rejects(
@@ -1563,7 +1570,7 @@ test('hub publish requires the public Blob pathname to match the artifact digest
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PathnameToken01234567890123456789';
-  const bytes = Buffer.from('pathname must be checked');
+  const bytes = await smallPack('pathname must be checked');
   writeFileSync(path.join(cwd, 'pathname.knolo'), bytes);
   const digest = createHash('sha256').update(bytes).digest('hex');
   const calls = [];
@@ -1639,7 +1646,7 @@ test('hub publish rejects loopback, private, link-local, and local-only Blob hos
       XDG_CONFIG_HOME: path.join(homeDir, '.config'),
     };
     const token = 'kno_LocalHostToken0123456789012345678';
-    const bytes = Buffer.from(`local Blob host ${host}`);
+    const bytes = await smallPack(`local Blob host ${host}`);
     writeFileSync(path.join(cwd, 'local.knolo'), bytes);
     const digest = createHash('sha256').update(bytes).digest('hex');
     const pathname = `sha256/${digest}.knolo`;
@@ -1704,7 +1711,10 @@ test('hub write credentials cannot be sent to a different registry', async () =>
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_RegistryBindingToken01234567890123456';
-  writeFileSync(path.join(cwd, 'bound.knolo'), Buffer.from('registry binding'));
+  writeFileSync(
+    path.join(cwd, 'bound.knolo'),
+    await smallPack('registry binding')
+  );
   await runHubLogin(['--token', token], { env, homeDir, print: () => {} });
 
   const fetchImpl = async () => {
