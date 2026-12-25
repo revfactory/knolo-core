@@ -149,7 +149,8 @@ export type KnowledgeFreshnessVerificationV1 = {
 
 /**
  * Extracts claim/file freshness metadata (`review_by`, `owner`, `source`, `claim_id`)
- * from Markdown YAML frontmatter or a Knolo citation header.
+ * from Markdown YAML frontmatter, a Knolo citation header, or a citation header
+ * that is followed by the frontmatter of the cited file.
  */
 export function extractFreshnessMetadataFromText(
   text: string
@@ -162,9 +163,12 @@ export function extractFreshnessMetadataFromText(
     .replace(/\r\n/gu, '\n')
     .replace(/\r/gu, '\n');
 
-  const frontmatter = parseFrontmatterBlock(normalized);
-  const header = parseCitationHeaderFields(normalized);
-  return mergeExtracted(frontmatter, header);
+  const header = splitCitationHeader(normalized);
+  if (!header) return parseFrontmatterBlock(normalized);
+  return mergeExtracted(
+    parseFrontmatterBlock(header.body),
+    parseCitationHeaderFields(header.lines)
+  );
 }
 
 /**
@@ -854,13 +858,13 @@ function parseFrontmatterBlock(text: string): ExtractedFreshnessMetadataV1 {
   return extractFromRecord(raw);
 }
 
-function parseCitationHeaderFields(text: string): ExtractedFreshnessMetadataV1 {
+function splitCitationHeader(
+  text: string
+): { lines: string[]; body: string } | null {
   const splitAt = text.indexOf('\n\n');
-  if (splitAt <= 0) return {};
-  const header = text.slice(0, splitAt);
-  const lines = header.split('\n');
+  if (splitAt <= 0) return null;
+  const lines = text.slice(0, splitAt).split('\n');
   if (
-    lines.length === 0 ||
     lines.some(
       (line) =>
         !/^(?:source|locator|when|agent|owner|review_by|reviewBy|claim_id|claimId): \S/u.test(
@@ -868,8 +872,14 @@ function parseCitationHeaderFields(text: string): ExtractedFreshnessMetadataV1 {
         )
     )
   ) {
-    return {};
+    return null;
   }
+  return { lines, body: text.slice(splitAt + 2) };
+}
+
+function parseCitationHeaderFields(
+  lines: readonly string[]
+): ExtractedFreshnessMetadataV1 {
   const raw: Record<string, unknown> = Object.create(null);
   for (const line of lines) {
     const colon = line.indexOf(': ');
