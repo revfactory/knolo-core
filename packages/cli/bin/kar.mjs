@@ -134,6 +134,10 @@ export async function runKarCli(argv) {
 async function evaluateCommand(kar, flags) {
   const { session, plan, query } = openSession(kar, flags, true);
   const result = kar.evaluateKar(session, { proposition: query, plan });
+  if (result.status === 'PLAN_INVALID') {
+    // On stderr, so the certificate on stdout stays the same. @knolo/core 6.2.7 does not export the validator here.
+    for (const issue of kar.validateKarPlan?.(plan).errors ?? []) console.error(`${issue.code} ${issue.message}`);
+  }
   if (flags.json) {
     console.log(JSON.stringify(result, null, 2));
     return;

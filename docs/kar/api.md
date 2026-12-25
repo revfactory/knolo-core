@@ -10,6 +10,7 @@ import {
   explainKarResult,
   createKarDossier,
   createKarCoverage,
+  validateKarPlan,
 } from '@knolo/core/kar';
 ```
 
