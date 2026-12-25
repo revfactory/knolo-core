@@ -29,6 +29,8 @@ export type CortexRetrieverResult = {
 export type CortexRetrieval = {
   hits: RetrievedHit[];
   receipt: CortexQueryReceiptV1;
+  /** The query as it was asked, set together with `v4Receipt`. */
+  query?: string;
   normalizedQuery: string;
   /** Full V4 receipt behind `receipt.replayHash`. Verification reads it for older traces. */
   v4Receipt?: QueryReceipt;
@@ -203,6 +205,7 @@ function retrieveV4(
   const receiptHit = result.receipt;
   return {
     hits,
+    query,
     normalizedQuery,
     receipt: {
       kind: 'v4-receipt',
