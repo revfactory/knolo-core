@@ -1,6 +1,7 @@
 import { tokenize, normalize } from '../tokenize.js';
 import { PROMISE_THEN } from '../utils/promise_then.js';
 import type { CortexV1 } from './cortex.js';
+import { fieldTerms, questionTerms } from './terms.js';
 import type { MemoryEngramV1 } from './engram.js';
 import {
   isUnmatchableFilter,
@@ -64,7 +65,7 @@ export function recall(
   );
   const rawTopK = ownField(opts, 'topK');
 
-  const queryTerms = tokenize(query).map((token) => token.term);
+  const queryTerms = questionTerms(tokenize(query));
   const hasQuery = queryTerms.length > 0;
   const kinds = readStringFilterList(rawKind, 'kind');
   const namespaces = readStringFilterList(rawNamespace, 'namespace');
@@ -206,9 +207,7 @@ function scoreMemory(
 ): MemoryRecallHitV1 {
   const lexicalScore = scoreTokenOverlap(
     queryTerms,
-    tokenize(typeof memory.text === 'string' ? memory.text : '').map(
-      (token) => token.term
-    )
+    fieldTerms(tokenize(typeof memory.text === 'string' ? memory.text : ''))
   );
   const kindScore = scoreKind(memory, queryTerms, filters.kindFilters);
   const labelScore = scoreLabelSignal(memory, queryTerms, filters.labelFilters);
@@ -264,10 +263,7 @@ function scoreKind(
   if (kindFilters.length > 0) {
     return kindFilters.includes(kind) ? 1 : 0;
   }
-  return scoreTokenOverlap(
-    queryTerms,
-    tokenize(kind).map((token) => token.term)
-  );
+  return scoreTokenOverlap(queryTerms, fieldTerms(tokenize(kind)));
 }
 
 function scoreLabelSignal(
@@ -286,7 +282,7 @@ function scoreLabelSignal(
   }
   return scoreTokenOverlap(
     queryTerms,
-    tokenize(normalizedLabels.join(' ')).map((token) => token.term)
+    fieldTerms(tokenize(normalizedLabels.join(' ')))
   );
 }
 
@@ -300,7 +296,7 @@ function scoreNamespaceSignal(
   }
   return scoreTokenOverlap(
     queryTerms,
-    tokenize(String(memory.namespace ?? '')).map((token) => token.term)
+    fieldTerms(tokenize(String(memory.namespace ?? '')))
   );
 }
 
@@ -314,13 +310,16 @@ function scoreSourceSignal(
   }
   return scoreTokenOverlap(
     queryTerms,
-    tokenize(String(memory.source ?? '')).map((token) => token.term)
+    fieldTerms(tokenize(String(memory.source ?? '')))
   );
 }
 
-function scoreTokenOverlap(queryTerms: string[], fieldTerms: string[]): number {
+function scoreTokenOverlap(
+  queryTerms: string[],
+  storedTerms: string[]
+): number {
   const q = new Set(queryTerms.filter(Boolean));
-  const f = new Set(fieldTerms.filter(Boolean));
+  const f = new Set(storedTerms.filter(Boolean));
   if (q.size === 0 || f.size === 0) return 0;
   let matched = 0;
   for (const term of q) {
