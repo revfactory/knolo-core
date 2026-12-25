@@ -1,5 +1,8 @@
 import { withPatchOpReason } from './patch_op_problem.js';
-import { createPackFingerprint } from './semantic/sidecar.js';
+import {
+  createPackFingerprint,
+  createPackFingerprint627,
+} from './semantic/sidecar.js';
 import { getTextDecoder, getTextEncoder } from './utils/utf8.js';
 import type { BuildInputDoc } from './builder.js';
 import type { Pack } from './pack.runtime.js';
@@ -187,7 +190,10 @@ export async function applyPatchPack(
 ): Promise<LivePack> {
   const normalized = normalizePatchPack(patch);
   const expected = createPackFingerprint(base);
-  if (normalized.baseFingerprint !== expected) {
+  if (
+    normalized.baseFingerprint !== expected &&
+    normalized.baseFingerprint !== createPackFingerprint627(base)
+  ) {
     throw new Error(
       `Patch pack base fingerprint mismatch: expected ${expected}, got ${normalized.baseFingerprint}.`
     );
