@@ -98,7 +98,7 @@ export function createMemoryId(
   if (!isPlainObject(input)) {
     throw new Error('Memory id input must be an object.');
   }
-  const kind = normalizeMemoryKind(ownField(input, 'kind') as string);
+  const kind = foldMemoryKind(ownField(input, 'kind') as string);
   if (!kind) {
     throw new Error('Memory kind must be a non-empty string.');
   }
@@ -185,6 +185,11 @@ export function normalizeMemoryInput(
 // Also normalizes link relations (linkMemories and replayed link ops), so the
 // error names both.
 export function normalizeMemoryKind(kind: string): string {
+  return foldMemoryKind(kind).normalize('NFC');
+}
+
+// The NFKD form. Stored memory ids hash it, so it must not change.
+function foldMemoryKind(kind: string): string {
   return normalize(memoryString(kind, 'kind or link relation')).replace(/\s+/g, ' ').trim();
 }
 
@@ -199,7 +204,7 @@ export function normalizeMemoryNamespace(namespace?: string): string | undefined
 
 export function normalizeMemorySource(source?: string): string | undefined {
   const normalized = normalize(memoryString(source, 'source')).replace(/\s+/g, ' ').trim();
-  return normalized || undefined;
+  return normalized.normalize('NFC') || undefined;
 }
 
 export function normalizeMemoryActor(actor: string): string {
