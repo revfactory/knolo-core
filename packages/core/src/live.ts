@@ -332,7 +332,7 @@ export async function createLivePack(
   return new LivePack(base, opts).addDocuments(normalizedDocs);
 }
 
-type LiveDocumentPatch = {
+export type LiveDocumentPatch = {
   id: string;
   text?: string;
   heading?: string;
