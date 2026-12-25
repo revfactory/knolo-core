@@ -42,10 +42,6 @@ function ownField(value: object, key: PropertyKey): unknown {
     : undefined;
 }
 
-const ERROR_STACK = Object.getOwnPropertyDescriptor(
-  Error.prototype,
-  'stack'
-)?.get;
 const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype,
   'byteLength'
