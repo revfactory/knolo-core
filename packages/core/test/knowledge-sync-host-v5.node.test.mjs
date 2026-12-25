@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -19,7 +19,7 @@ import {
   executeKnowledgeSyncHostFastForwardV5,
 } from '../dist/node.js';
 
-function fixture() {
+function fixture(withKeyring = true) {
   const base = createKnowledgeImageV5({
     objects: [
       {
@@ -40,7 +40,7 @@ function fixture() {
       },
     ],
   });
-  const keyringRoot = `sha256-${'a'.repeat(64)}`;
+  const keyringRoot = withKeyring ? `sha256-${'a'.repeat(64)}` : undefined;
   const request = createKnowledgeSyncRequestV1({
     version: 1,
     kind: 'sync-request',
@@ -129,6 +129,35 @@ test('V5 host deployment discovers and verifies one peer through the reference a
       'deployment.succeeded',
     ]
   );
+});
+
+test('the README host deployment example reaches its peer', async () => {
+  const value = fixture(false);
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const blocks = [...readme.matchAll(/```ts\r?\n([\s\S]*?)```/g)]
+    .map((match) => match[1])
+    .filter((code) => code.includes('new InMemoryKnowledgeSyncHostAdapterV5('));
+  assert.equal(blocks.length, 1);
+
+  const logged = [];
+  const scope = {
+    InMemoryKnowledgeSyncHostAdapterV5,
+    KnowledgeSyncReplayCacheV1,
+    executeKnowledgeSyncHostDeploymentV5,
+    request: value.request,
+    answerRequest: () => responseFor(value),
+    resolveKey: () => Uint8Array.from([9]),
+    verifySignature: () => true,
+    Date: { now: () => 150 },
+    console: { log: (...args) => logged.push(args) },
+  };
+  const AsyncFunction = (async () => {}).constructor;
+  await new AsyncFunction(
+    ...Object.keys(scope),
+    blocks[0].replace(/^import [\s\S]*?;\r?\n/gm, '')
+  )(...Object.values(scope));
+
+  assert.deepEqual(logged, [['peer-a', value.remote.bytes.length]]);
 });
 
 test('V5 host deployment does not retry after checkpoint persistence fails post-exchange', async () => {
@@ -380,6 +409,71 @@ test('V5 host deployment does not retry expired or replayed requests', async () 
   );
   assert.equal(replayCalls, 1);
   assert.ok(replayEvents.some((event) => event.kind === 'deployment.replayed'));
+});
+
+test('V5 host deployment checks the response at the time it arrives', async () => {
+  const value = fixture();
+  let time = 150;
+  let responseWindow;
+  const adapter = new InMemoryKnowledgeSyncHostAdapterV5([
+    {
+      peerId: 'remote',
+      handler: () => {
+        // The peer signs while the request is in flight, then the reply and
+        // the image take their own time to come back.
+        const { requestId, signature, ...unsigned } = value.response;
+        const response = createKnowledgeSyncResponseV1({
+          ...unsigned,
+          request: value.request,
+          ...responseWindow,
+        });
+        response.signature = signature;
+        time = 170;
+        return {
+          responseBytes: encodeKnowledgeSyncResponseV1(response),
+          imageBytes: value.remote.bytes,
+        };
+      },
+    },
+  ]);
+  const deploy = async (now) => {
+    time = 150;
+    const events = [];
+    const replayCache = new KnowledgeSyncReplayCacheV1();
+    const outcome = await executeKnowledgeSyncHostDeploymentV5({
+      request: value.request,
+      discovery: adapter,
+      transport: adapter,
+      verification: verification(replayCache),
+      now,
+      peerId: 'remote',
+      monitor: (event) => events.push(event.kind),
+    }).then(
+      (result) => result.image.stateRoot,
+      // The first sentence; an error may go on with the reason.
+      (error) => error.message.split('.')[0]
+    );
+    return { outcome, last: events.at(-1), admitted: replayCache.size };
+  };
+  const synced = {
+    outcome: value.remote.stateRoot,
+    last: 'deployment.succeeded',
+    admitted: 1,
+  };
+  const expired = {
+    outcome: 'V5 sync message is outside its validity window',
+    last: 'deployment.expired',
+    admitted: 0,
+  };
+
+  responseWindow = { issuedAt: 160, expiresAt: 300 };
+  assert.deepEqual(await deploy(() => time), synced);
+  // A fixed time stays fixed.
+  assert.deepEqual(await deploy(150), expired);
+
+  responseWindow = { issuedAt: 100, expiresAt: 165 };
+  assert.deepEqual(await deploy(() => time), expired);
+  assert.deepEqual(await deploy(150), synced);
 });
 
 test('V5 host deployment reports a full replay cache as a failure, not as a replay', async () => {

@@ -53,6 +53,37 @@ test('parseAuthoringDocument preserves maxDepth: 0 for flat YAML maps and reject
   assert.equal(nested.diagnostics[0].code, 'CEG_LIMIT_EXCEEDED');
 });
 
+test('one "---" line may open a YAML document', () => {
+  const body = 'format: ceg-source-1\nconcepts:\n  leave:\n    label: Leave\n';
+  const plain = parseAuthoringDocument(body);
+  assert.equal(plain.ok, true);
+  for (const opening of [
+    '---\n',
+    '---\r\n',
+    '--- # leave policy\n',
+    '# leave policy\n\n---\n',
+    '\uFEFF---\n',
+    '\uFEFF# leave policy\n---\n',
+  ]) {
+    assert.deepEqual(parseAuthoringDocument(opening + body), plain, JSON.stringify(opening));
+  }
+  assert.deepEqual(parseAuthoringDocument('---\n- a\n- b\n'), { ok: true, value: ['a', 'b'] });
+
+  // It is still one document, and line numbers still count the marker.
+  for (const [text, code, path] of [
+    [`${body}---\n${body}`, 'CEG_YAML_UNSUPPORTED', '5'],
+    [`---\n---\n${body}`, 'CEG_YAML_UNSUPPORTED', '2'],
+    [`  ---\n${body}`, 'CEG_YAML_UNSUPPORTED', '1'],
+    ['---\na: 1\na: 2\n', 'CEG_DUPLICATE_KEY', '3'],
+    ['---\n', 'CEG_PARSE', ''],
+  ]) {
+    const refused = parseAuthoringDocument(text);
+    assert.equal(refused.ok, false, JSON.stringify(text));
+    assert.equal(refused.diagnostics[0].code, code, JSON.stringify(text));
+    assert.equal(refused.diagnostics[0].path, path, JSON.stringify(text));
+  }
+});
+
 test('parseYamlSubset reads limit getters once (no TOCTOU)', () => {
   let bytesReads = 0;
   let linesReads = 0;
@@ -91,6 +122,51 @@ test('parseYamlSubset rejects unescaped inner double quotes and escaped closing 
   assert.deepEqual(ok.value, { a: 'escaped "quote" and \\ slash' });
 });
 
+test('parseYamlSubset reads the character escapes of double-quoted text', () => {
+  // The bytes PyYAML writes for these labels with its default settings.
+  const text = [
+    'concepts:',
+    '  leave:',
+    '    label: "Cong\\xE9 annuel"',
+    '    note: "Dur\\xE9e\\_: 5"',
+    '  vacation:',
+    '    label: "\\uC5F0\\uCC28 \\uD734\\uAC00 \\U0001F600" # Korean',
+    '"cong\\xe9": "JSON writes a pair: \\ud83d\\ude00"',
+    '"\\L\\P\\N": 1',
+  ].join('\n');
+  assert.deepEqual(parseYamlSubset(text, CEG_LIMITS), {
+    ok: true,
+    value: {
+      concepts: {
+        leave: { label: 'Congé annuel', note: 'Durée\u00a0: 5' },
+        vacation: { label: '연차 휴가 😀' },
+      },
+      congé: 'JSON writes a pair: 😀',
+      '\u2028\u2029\u0085': 1,
+    },
+  });
+
+  for (const bad of [
+    'a: "\\xE"',
+    'a: "\\u00E"',
+    'a: "\\u+0E9"',
+    'a: "\\U0001F60"',
+    'a: "\\U00110000"',
+    'a: "\\0"',
+    'a: "\\x00"',
+    'a: "\\u0000"',
+    'a: "\\ud83d"',
+    'a: "\\ude00\\ud83d"',
+    'a: "\\d+"',
+    'a: "\\bword"',
+    '"\\x5f_proto__": 1',
+  ]) {
+    const res = parseYamlSubset(bad, CEG_LIMITS);
+    assert.equal(res.ok, false, `expected failure for ${bad}`);
+    assert.equal(res.diagnostics[0].code, 'CEG_PARSE');
+  }
+});
+
 test('parseYamlSubset rejects stray unescaped single quotes even when doubled quotes are present', () => {
   for (const bad of ["a: 'x''y'z'", "a: 'x''''", "a: 'x'y'"]) {
     const res = parseYamlSubset(bad, CEG_LIMITS);
@@ -111,4 +187,40 @@ test('parseYamlSubset still rejects reserved prototype keys', () => {
     assert.equal(res.ok, false);
     assert.equal(res.diagnostics[0].code, 'CEG_PARSE');
   }
+});
+
+test('parseYamlSubset keeps "#" and quote characters that are part of plain text', () => {
+  const text = [
+    "# Leave policy: don't edit by hand",
+    'source: https://example.org/leave.md#notice',
+    'label: C# guide  # reviewed',
+    "note: Don't renew # legal's comment",
+    'title: The "old" policy # superseded',
+    "owner's team: HR",
+    'evidence:',
+    '  - handbook.md#leave # section link',
+    "  - 'it''s # quoted' # comment",
+    '  - alias: "a # b" # comment',
+    '    "key # one": leave.md#2',
+    'empty: # nothing yet',
+  ].join('\n');
+  const res = parseYamlSubset(text, CEG_LIMITS);
+  assert.deepEqual(res, {
+    ok: true,
+    value: {
+      source: 'https://example.org/leave.md#notice',
+      label: 'C# guide',
+      note: "Don't renew",
+      title: 'The "old" policy',
+      "owner's team": 'HR',
+      evidence: [
+        'handbook.md#leave',
+        "it's # quoted",
+        { alias: 'a # b', 'key # one': 'leave.md#2' },
+      ],
+      empty: null,
+    },
+  });
+  // A byte order mark before the first comment does not hide it.
+  assert.deepEqual(parseYamlSubset(`\uFEFF${text}`, CEG_LIMITS), res);
 });

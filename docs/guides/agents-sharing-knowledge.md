@@ -62,7 +62,7 @@ How Hub, Box, and MCP fit together is in
 Publish the skill pack to the hub:
 
 ```bash
-knolo skill publish dist/refund-policy.knolo-skill
+knolo skill publish dist/refund-policy.knolo-skill --category business
 ```
 
 That send goes to `https://hub.knolo.dev` and needs a stored publish token.
@@ -174,7 +174,8 @@ public endpoint list from Hub and does not download a pack. A
 from a verified image. It does not mount a store or adopt the image.
 
 The host adapter is
-[`@knolo/exchange`](../../packages/exchange/README.md). Sync between replicas
-that already share history stays on the V5 sync coordinator. The in-memory
-sync adapter remains a test double
-([host deployment](../V5_HOST_DEPLOYMENT.md)).
+[`@knolo/exchange`](../../packages/exchange/README.md). Its
+[configuration](../../packages/exchange/README.md#configuration) section shows
+`exchange.json` and the keyring it names. Sync between replicas that already
+share history stays on the V5 sync coordinator. The in-memory sync adapter
+remains a test double ([host deployment](../V5_HOST_DEPLOYMENT.md)).

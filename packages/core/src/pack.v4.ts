@@ -1,7 +1,7 @@
 import { toOffsetLexicalPostings } from './compression/vqf1/lexical_postings.js';
 import type { Pack, PackChunk } from './pack.runtime.js';
 import type { BuildInputDoc } from './builder.js';
-import { getTextDecoder, getTextEncoder } from './utils/utf8.js';
+import { getStrictTextDecoder, getTextEncoder } from './utils/utf8.js';
 import { sha256Hex } from './utils/sha256.js';
 import { validateClaimGraph } from './graph/claim_graph.js';
 import { analyzerProfileDigest, resolveAnalyzerProfile } from './analyzer.js';
@@ -24,13 +24,15 @@ export type PackManifestV4 = {
 };
 
 export function serializePackV4(pack: Pack, docs: BuildInputDoc[]): Uint8Array {
+  const analyzer = resolveAnalyzerProfile(pack.meta.analyzer?.id as any);
+  const analyzerVersion = `${analyzer.id}@${analyzerProfileDigest(analyzer)}`;
   const enc = getTextEncoder();
   const manifest: PackManifestV4 = { version: 4, sources: docs.map((doc, i) => ({
     id: doc.id ?? `block-${i}`,
     digest: `sha256-${sha256Hex(enc.encode(doc.text))}`,
     mediaType: 'text/plain',
     ...(doc.namespace ? { namespace: doc.namespace } : {}),
-    parserVersion: 'knolo-raw-v1', analyzerVersion: `${resolveAnalyzerProfile(pack.meta.analyzer?.id as any).id}@${analyzerProfileDigest(resolveAnalyzerProfile(pack.meta.analyzer?.id as any))}`,
+    parserVersion: 'knolo-raw-v1', analyzerVersion,
     chunking: { strategy: 'document', version: '1' },
   })) };
   const sections: Section[] = [
@@ -85,7 +87,7 @@ export function isPackV4(buf: ArrayBuffer): boolean {
   return String.fromCharCode(...bytes) === PACK_V4_MAGIC;
 }
 
-export function inspectPackV4(buf: ArrayBuffer): { format: 4; version: number; flags: number; sections: Array<{ name: string; schema: number; encoding: string; required: boolean; offset: number; length: number; digest: string }>; manifest: PackManifestV4; manifestDigest: string; packDigest: string } {
+export function inspectPackV4(buf: ArrayBuffer): { format: 4; version: number; flags: number; sections: Array<{ name: string; schema: number; encoding: string; required: boolean; capabilities: string[]; offset: number; length: number; digest: string }>; manifest: PackManifestV4; manifestDigest: string; packDigest: string } {
   const container = readVerifiedContainer(buf);
   return {
     format: 4,
@@ -240,7 +242,10 @@ function readVerifiedContainer(buf: ArrayBuffer): {
     sectionCount < 1 ||
     sectionCount > 1024 ||
     manifestLength > headerLength ||
-    directoryLength > headerLength
+    directoryLength > headerLength ||
+    // Writers store 0 here, and no digest covers these fields.
+    flags !== 0 ||
+    dv.getUint32(28, true) !== 0
   ) {
     throw new Error('Invalid v4 pack header.');
   }
@@ -295,6 +300,16 @@ function readVerifiedContainer(buf: ArrayBuffer): {
     if (entry.required && !KNOWN_SECTIONS.has(entry.name)) {
       throw new Error(`Unsupported required v4 section: ${entry.name}.`);
     }
+    // This reader knows one layout per section. Never parse another one as it.
+    if (
+      KNOWN_SECTIONS.has(entry.name) &&
+      (entry.schema !== 1 ||
+        entry.encoding !== (entry.name === 'postings' ? 'raw' : 'json'))
+    ) {
+      throw new Error(
+        `Unsupported v4 section schema or encoding: ${entry.name}.`
+      );
+    }
     const offset = entry.offset as number;
     const length = entry.length as number;
     const bytes = new Uint8Array(buf, offset, length);
@@ -342,15 +357,10 @@ function isOptionalNullableString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === 'string';
 }
 
-const STRICT_UTF8_DECODER =
-  typeof TextDecoder !== 'undefined'
-    ? new TextDecoder('utf-8', { fatal: true })
-    : undefined;
+const STRICT_UTF8_DECODER = getStrictTextDecoder();
 
 function decodeStrictUtf8(bytes: Uint8Array): string {
-  return STRICT_UTF8_DECODER
-    ? STRICT_UTF8_DECODER.decode(bytes)
-    : getTextDecoder().decode(bytes);
+  return STRICT_UTF8_DECODER.decode(bytes);
 }
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
@@ -362,8 +372,8 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 }
 
 function u32Bytes(values: Uint32Array): Uint8Array { const out = new Uint8Array(values.length * 4); const dv = new DataView(out.buffer); for (let i=0;i<values.length;i++) dv.setUint32(i*4, values[i], true); return out; }
-function writeAscii(out: Uint8Array, offset: number, value: string, length: number): void { const bytes = new TextEncoder().encode(value); if (bytes.length > length) throw new Error('Digest exceeds v4 header field.'); out.set(bytes, offset); }
-function readAscii(out: Uint8Array, offset: number, length: number): string { return new TextDecoder('utf-8', { fatal: true }).decode(out.slice(offset, offset + length)).replace(/\0+$/, ''); }
+function writeAscii(out: Uint8Array, offset: number, value: string, length: number): void { const bytes = getTextEncoder().encode(value); if (bytes.length > length) throw new Error('Digest exceeds v4 header field.'); out.set(bytes, offset); }
+function readAscii(out: Uint8Array, offset: number, length: number): string { return decodeStrictUtf8(out.slice(offset, offset + length)).replace(/\0+$/, ''); }
 
 function analyzeChunk(text: string, id: number, pack: Pack): PackChunk {
   const lines = text.split(/\r?\n/);

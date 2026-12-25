@@ -154,6 +154,42 @@ test('a flipped pack byte returns no chunk text', async () => {
   assert.equal(JSON.stringify(result).includes('kept local note'), false);
 });
 
+test('an unchanged image stays mounted and a changed one is checked again', async () => {
+  const dir = await tempSample();
+  await code.buildCodeImage(dir);
+  const packPath = path.join(dir, '.knolo/workspace.knolo');
+  const pinPath = path.join(dir, '.knolo/workspace.pin.json');
+  const pack = await readFile(packPath);
+  const pin = JSON.parse(await readFile(pinPath, 'utf8'));
+  const ask = () => code.codeImageQuery({ root: dir, query: 'addedLater' });
+
+  const first = await code.loadCodeImage(dir);
+  assert.equal((await code.loadCodeImage(dir, first)).pack, first.pack);
+  assert.deepEqual((await ask()).chunks, []);
+
+  const flipped = Buffer.from(pack);
+  flipped[flipped.length - 1] ^= 1;
+  await writeFile(packPath, flipped);
+  assert.equal((await ask()).error, 'CODE_PIN_MISMATCH');
+  await writeFile(packPath, pack);
+
+  const wrongDigest = { ...pin, packDigest: `sha256-${'0'.repeat(64)}` };
+  await writeFile(pinPath, JSON.stringify(wrongDigest));
+  assert.equal((await ask()).error, 'CODE_PIN_MISMATCH');
+  await assert.rejects(code.loadCodeImage(dir, first), {
+    code: 'CODE_PIN_MISMATCH',
+  });
+
+  await writeFile(
+    path.join(dir, 'later.ts'),
+    'export function addedLater() {\n  return 1;\n}\n'
+  );
+  await code.buildCodeImage(dir);
+  const rebuilt = await ask();
+  assert.equal(rebuilt.chunks[0].path, 'later.ts');
+  assert.notEqual((await code.loadCodeImage(dir, first)).pack, first.pack);
+});
+
 test('a symlink outside the root is refused', async () => {
   const dir = await mkdirTemp();
   await mkdir(dir, { recursive: true });
@@ -168,6 +204,40 @@ test('a symlink outside the root is refused', async () => {
     assert.equal(error.code, 'CODE_PATH_ESCAPE');
     return true;
   });
+});
+
+test('a build leaves out virtual environments and files that .gitignore excludes', async () => {
+  const dir = await mkdirTemp();
+  const functions = Array.from(
+    { length: 201 },
+    (_, index) => `def f${index}():\n    return ${index}\n`
+  ).join('');
+  const files = {
+    '.gitignore': '# build output\n/out/\n*.gen.ts\n!keep.gen.ts\n\n',
+    'app.py': 'def refund_window(days):\n    return days <= 30\n',
+    'env/pyvenv.cfg': 'home = /usr/bin\n',
+    'env/lib/site-packages/pip.py': functions,
+    'keep.gen.ts': 'export const keep = 1;\n',
+    'out/main.js': 'var a = 1;\n'.repeat(30_000),
+    'src/client.gen.ts': 'export const client = 1;\n',
+    'src/out/route.ts': 'export const route = 1;\n',
+    'web/.gitignore': 'public/**/*.js\r\ntmp?\r\n',
+    'web/page.js': 'export const page = 1;\n',
+    'web/public/a/b/vendor.js': 'export const vendor = 1;\n',
+    'web/tmp1/draft.js': 'export const draft = 1;\n',
+  };
+  for (const [name, text] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(dir, name)), { recursive: true });
+    await writeFile(path.join(dir, name), text);
+  }
+  await code.buildCodeImage(dir);
+  const { pack } = await code.loadCodeImage(dir);
+  assert.deepEqual([...new Set(pack.docIds)].sort(), [
+    'app.py',
+    'keep.gen.ts',
+    'src/out/route.ts',
+    'web/page.js',
+  ]);
 });
 
 test('oversized files and chunk caps fail closed', async () => {
@@ -486,6 +556,110 @@ test('jsx files are scanned', async () => {
   const structure = chunks.find((chunk) => chunk.kind === 'structure');
   assert.equal(structure.text.includes('jsx-body-marker'), false);
   assert.equal(structure.text.includes('function View'), true);
+});
+
+test('functions assigned to a name at the top level are indexed', async () => {
+  const root = await mkdirTemp();
+  await writeFile(
+    path.join(root, 'form.tsx'),
+    [
+      'const LIMIT = 3;',
+      'const trim = (value: string) => value.trim();',
+      'const Row = React.memo(() => <li>rowmarker</li>);',
+      'const Cell = memo(forwardRef(() => <td>cellmarker</td>));',
+      'const names = rows.map((row) => row.name);',
+      'const save = async () => 1,',
+      '  reset = function () { return "resetmarker"; };',
+      'const Form = () => {',
+      '  const submit = () => "submitmarker";',
+      '  return <form onSubmit={submit}>{trim("formmarker")}</form>;',
+      '};',
+      'export default Form;',
+    ].join('\n')
+  );
+  await writeFile(
+    path.join(root, 'server.js'),
+    [
+      "const crypto = require('crypto');",
+      'exports.hash = (value) => crypto.hash("sha256", value);',
+      'app.use = function use(fn) { return "usemarker"; };',
+      'Stack.prototype.push = app.push = function () {};',
+      "exports['not-found'] = () => 404;",
+      'module.exports.crypto = crypto;',
+      'module.exports = function () { return app; };',
+      'function start() {}',
+      'app.ready = 1;',
+    ].join('\n')
+  );
+  const chunks = await code.scanWorkspace(root);
+  const found = (file) =>
+    chunks
+      .filter((chunk) => chunk.path === file && chunk.kind === 'function')
+      .map(({ name, start, end }) => `${name} ${start}-${end}`);
+  assert.deepEqual(found('form.tsx'), [
+    'trim 2-2',
+    'Row 3-3',
+    'Cell 4-4',
+    'save 6-6',
+    'reset 7-7',
+    'Form 8-11',
+  ]);
+  assert.deepEqual(found('server.js'), [
+    'hash 2-2',
+    'use 3-3',
+    'push 4-4',
+    'not_found 5-5',
+    'exports 7-7',
+    'start 8-8',
+  ]);
+
+  await code.buildCodeImage(root);
+  for (const [query, name] of [
+    ['formmarker', 'Form'],
+    ['cellmarker', 'Cell'],
+    ['usemarker', 'use'],
+  ]) {
+    const result = await code.codeImageQuery({ root, query });
+    assert.deepEqual(
+      result.chunks.map((chunk) => chunk.name),
+      [name]
+    );
+  }
+  // The structure lists them in the order of the file, without the bodies.
+  const structure = await code.codeImageStructure('form.tsx', root);
+  assert.equal(
+    structure.chunks[0].text,
+    [
+      'file form.tsx',
+      'const trim = (value: string) => ;',
+      'const Row = React.memo(() => );',
+      'const Cell = memo(forwardRef(() => ));',
+      'const save = async () =>',
+      'const reset = function ()',
+      'const Form = () => ;',
+      'export default Form;',
+      '',
+    ].join('\n')
+  );
+});
+
+test('a file with too many assigned functions keeps its other chunks', async () => {
+  const root = await mkdirTemp();
+  const getters = (count) =>
+    Array.from(
+      { length: count },
+      (_, i) => `proto.User.prototype.get${i} = function () { return ${i}; };`
+    );
+  const scan = async (count) => {
+    await writeFile(
+      path.join(root, 'user_pb.js'),
+      ['function init() {}', ...getters(count)].join('\n')
+    );
+    const chunks = await code.scanWorkspace(root);
+    return chunks.filter((chunk) => chunk.kind === 'function').length;
+  };
+  assert.equal(await scan(199), 200);
+  assert.equal(await scan(200), 1);
 });
 
 test('expand returns one verified range', async () => {

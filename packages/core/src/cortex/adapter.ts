@@ -78,6 +78,11 @@ function hasOwn(record: object, key: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
 }
 
+/** A model that answers in JSON writes `null` for a list it leaves out. */
+function optionalField(record: Record<string, unknown>, key: string): unknown {
+  return ownField(record, key) ?? undefined;
+}
+
 function ownField(record: Record<string, unknown>, key: string): unknown {
   return hasOwn(record, key) ? record[key] : undefined;
 }
@@ -96,7 +101,12 @@ function hasInternalSlot(
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (!value || typeof value !== 'object') return false;
+  try {
+    if (Array.isArray(value)) return false;
+  } catch {
+    return false; // a revoked Proxy
+  }
   if (ArrayBuffer.isView(value)) return false;
   if (TYPED_ARRAY_TAG) {
     try {
@@ -152,10 +162,9 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
     }
   }
   if (hasErrorBrand(value)) return false;
-  const tag = OBJECT_TO_STRING.call(value);
-  if (tag === '[object Arguments]') return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  // Only own fields are read, so class instances and records of another realm are fine,
+  // as they are for refineQuery.
+  return OBJECT_TO_STRING.call(value) === '[object Object]';
 }
 
 function readDenseArray(
@@ -230,7 +239,7 @@ export function validateSelection(
   }
   const rawSelectedIds = ownField(output, 'selectedIds');
   const rawReason = ownField(output, 'reason');
-  const rawRejected = ownField(output, 'rejected');
+  const rawRejected = optionalField(output, 'rejected');
   if (!Array.isArray(rawSelectedIds) || typeof rawReason !== 'string') {
     throw new CortexError(
       'CORTEX_MODEL_UNBOUND',
@@ -322,9 +331,9 @@ export function validateSynthesis(
     );
   }
   const text = ownField(output, 'text');
-  const rawClaims = ownField(output, 'claims');
-  const rawCitations = ownField(output, 'citations');
-  const rawGaps = ownField(output, 'gaps');
+  const rawClaims = optionalField(output, 'claims');
+  const rawCitations = optionalField(output, 'citations');
+  const rawGaps = optionalField(output, 'gaps');
   if (typeof text !== 'string') {
     throw new CortexError(
       'CORTEX_MODEL_UNBOUND',

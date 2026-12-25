@@ -12,6 +12,7 @@ import {
   inspectKnowledgeImageV5,
   migrateV4ToV5,
   mountKnowledgeImageV5,
+  queryKnowledgeImageV5,
   verifyKnowledgeImageV5,
 } from '../dist/index.js';
 
@@ -80,6 +81,20 @@ test('V5 verifier fails closed on truncation, digest tampering, and missing supe
   const noSuperblock = image.bytes.slice();
   noSuperblock.fill(0, 16, 16 + 128 * 2);
   assert.throws(() => verifyKnowledgeImageV5(noSuperblock), /superblock/i);
+});
+
+test('V5 verifier rejects header flags and reserved bytes that no digest covers', () => {
+  const image = sharedFixture();
+  for (const offset of [10, 11, 14, 15]) {
+    for (const value of [0x01, 0x80]) {
+      const changed = image.slice();
+      changed[offset] = value;
+      for (const read of [verifyKnowledgeImageV5, mountKnowledgeImageV5, inspectKnowledgeImageV5]) {
+        assert.throws(() => read(changed), /Unsupported V5 image header/, `${read.name}: byte ${offset} = ${value}`);
+      }
+    }
+  }
+  assert.equal(verifyKnowledgeImageV5(image).segments.length, 3);
 });
 
 test('V5 verifier rejects malformed digest-typed commit fields', () => {
@@ -199,4 +214,27 @@ test('canonicalCbor rejects bigints outside the 64-bit CBOR range instead of wra
   );
   assert.equal(decodeCanonicalCbor(canonicalCbor((1n << 64n) - 1n)), (1n << 64n) - 1n);
   assert.equal(decodeCanonicalCbor(canonicalCbor(-(1n << 64n))), -(1n << 64n));
+});
+
+test('V5 functions name a V4 pack and the ways to open it', async () => {
+  const pack = await buildPack([{ id: 'a', text: 'Valve pressure passed.' }]);
+  for (const open of [
+    mountKnowledgeImageV5,
+    verifyKnowledgeImageV5,
+    (bytes) => queryKnowledgeImageV5(bytes, 'FROM chunk LIMIT 1'),
+  ]) {
+    assert.throws(
+      () => open(pack),
+      /V4 pack.*mountPack\(\).*migrateV4ToV5\(\)/
+    );
+  }
+  assert.throws(
+    () => mountKnowledgeImageV5(new Uint8Array(pack.length)),
+    /^Error: Invalid V5 image magic\.$/
+  );
+  const { image } = await migrateV4ToV5(pack);
+  assert.equal(
+    queryKnowledgeImageV5(image, 'FROM chunk LIMIT 1').hits.length,
+    1
+  );
 });

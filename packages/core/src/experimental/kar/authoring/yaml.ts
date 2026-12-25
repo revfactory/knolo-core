@@ -24,7 +24,8 @@ export function parseYamlSubset(text: string, limits: CegLimits): YamlParse {
     return fail('CEG_LIMIT_EXCEEDED', '', `Source exceeds ${safeLimits.maxSourceBytes} bytes.`);
   }
   if (text.includes('\0')) return fail('CEG_PARSE', '', 'Source contains a NUL byte.');
-  const raw = text.split(/\r\n|\n|\r/);
+  // A byte order mark is not part of the first line.
+  const raw = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).split(/\r\n|\n|\r/);
   if (raw.length > safeLimits.maxLines) {
     return fail('CEG_LIMIT_EXCEEDED', '', `Source exceeds ${safeLimits.maxLines} lines.`);
   }
@@ -39,6 +40,8 @@ export function parseYamlSubset(text: string, limits: CegLimits): YamlParse {
     const indent = leadingSpaces(stripped);
     lines.push({ indent, text: stripped.slice(indent).trimEnd(), number: index + 1 });
   }
+  // One "---" line may open the document. Many YAML tools write it.
+  if (lines[0]?.indent === 0 && lines[0].text === '---') lines.shift();
   if (lines.length === 0) return fail('CEG_PARSE', '', 'CEG source is empty.');
   try {
     const parsed = parseNode(lines, 0, safeLimits, 0);
@@ -130,7 +133,7 @@ function parseMap(
     }
     if (split.rest === undefined) {
       const next = lines[cursor + 1];
-      if (!next || next.indent <= indent) {
+      if (!next || !isKeyValueLine(next, indent)) {
         map[split.key] = null;
         cursor += 1;
         continue;
@@ -210,7 +213,7 @@ function parseSequence(
         }
         if (field.rest === undefined) {
           const next = lines[cursor + 1];
-          if (!next || next.indent <= follow.indent) {
+          if (!next || !isKeyValueLine(next, follow.indent)) {
             item[field.key] = null;
             cursor += 1;
             continue;
@@ -232,26 +235,21 @@ function parseSequence(
   return { value: items, index: cursor };
 }
 
+function isListLine(line: Line): boolean {
+  return line.text === '-' || line.text.startsWith('- ');
+}
+
+/** The value of a key is indented under it. A list may also start at the indent of its key. */
+function isKeyValueLine(line: Line, keyIndent: number): boolean {
+  return line.indent > keyIndent || (line.indent === keyIndent && isListLine(line));
+}
+
 function splitKey(text: string, line: number): { key: string; rest: string | undefined } {
   if (text.startsWith('-') || text.startsWith('{') || text.startsWith('[')) {
     throw new YamlError('CEG_YAML_UNSUPPORTED', String(line), 'Flow YAML and nested dashes in keys are not accepted.');
   }
-  let quote: '"' | "'" | null = null;
-  for (let index = 0; index < text.length; index += 1) {
-    const ch = text[index];
-    if (quote) {
-      if (ch === '\\' && quote === '"') {
-        index += 1;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === ':') {
+  for (let index = isQuote(text[0]) ? quotedEnd(text, 0) : 0; index < text.length; index += 1) {
+    if (text[index] === ':') {
       const key = text.slice(0, index).trim();
       const after = text.slice(index + 1);
       if (key.length === 0) throw new YamlError('CEG_PARSE', String(line), 'YAML key is empty.');
@@ -315,11 +313,15 @@ function parseDouble(text: string, line: number): string {
     throw new YamlError('CEG_PARSE', String(line), 'Unclosed double quote.');
   }
   let out = '';
+  let surrogate = false;
   for (let index = 1; index < text.length; index += 1) {
     const ch = text[index];
     if (ch === '"') {
       if (index !== text.length - 1) {
         throw new YamlError('CEG_PARSE', String(line), 'Unexpected characters after closing double quote.');
+      }
+      if (surrogate && LONE_SURROGATE.test(out)) {
+        throw new YamlError('CEG_PARSE', String(line), 'Unsupported string escape.');
       }
       return out;
     }
@@ -331,13 +333,43 @@ function parseDouble(text: string, line: number): string {
       if (next === '"' || next === '\\' || next === '/') out += next;
       else if (next === 'n') out += '\n';
       else if (next === 't') out += '\t';
-      else throw new YamlError('CEG_PARSE', String(line), 'Unsupported string escape.');
+      else {
+        const escaped = characterEscape(text, index + 1);
+        if (!escaped) throw new YamlError('CEG_PARSE', String(line), 'Unsupported string escape.');
+        if (LONE_SURROGATE.test(escaped.value)) surrogate = true;
+        out += escaped.value;
+        index += escaped.digits;
+      }
       index += 1;
       continue;
     }
     out += ch ?? '';
   }
   throw new YamlError('CEG_PARSE', String(line), 'Unclosed double quote.');
+}
+
+/** With the `u` flag a surrogate pair is one character, so only a lone half matches. */
+const LONE_SURROGATE = /[\ud800-\udfff]/u;
+const HEX_ESCAPE_DIGITS: Readonly<Record<string, number>> = { x: 2, u: 4, U: 8 };
+/** The names YAML gives to four characters that are hard to see. */
+const NAMED_ESCAPES: Readonly<Record<string, string>> = { _: '\u00a0', N: '\u0085', L: '\u2028', P: '\u2029' };
+
+/**
+ * Reads the character that an escape such as `\xE9`, `\u00E9`, `\U0001F600`
+ * or `\_` stands for. `start` is the index of the letter after the backslash.
+ * NUL stays refused, as it is in plain text.
+ */
+function characterEscape(text: string, start: number): { value: string; digits: number } | null {
+  const letter = text[start] ?? '';
+  const named = NAMED_ESCAPES[letter];
+  if (named !== undefined) return { value: named, digits: 0 };
+  const digits = HEX_ESCAPE_DIGITS[letter];
+  if (digits === undefined) return null;
+  const hex = text.slice(start + 1, start + 1 + digits);
+  if (hex.length !== digits || !/^[0-9A-Fa-f]+$/.test(hex)) return null;
+  const code = Number.parseInt(hex, 16);
+  if (code === 0 || code > 0x10ffff) return null;
+  return { value: String.fromCodePoint(code), digits };
 }
 
 function parseSingle(text: string, line: number): string {
@@ -363,25 +395,42 @@ function parseSingle(text: string, line: number): string {
   throw new YamlError('CEG_PARSE', String(line), 'Unclosed single quote.');
 }
 
+/**
+ * A `#` starts a comment only at the start of a line or after a space, and a
+ * quote opens a quoted scalar only where a key, value, or list item starts.
+ * Anywhere else both are plain text: `leave.md#notice`, `don't`.
+ */
 function stripComment(line: string): string {
-  let quote: '"' | "'" | null = null;
+  let atStart = true;
   for (let index = 0; index < line.length; index += 1) {
     const ch = line[index];
-    if (quote) {
-      if (ch === '\\' && quote === '"') {
-        index += 1;
-        continue;
-      }
-      if (ch === quote) quote = null;
+    if (ch === ' ') {
+      if (line[index - 1] === ':') atStart = true;
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === '#') return line.slice(0, index);
+    if (ch === '#' && (index === 0 || line[index - 1] === ' ')) return line.slice(0, index);
+    if (atStart && isQuote(ch)) index = quotedEnd(line, index) - 1;
+    atStart = atStart && ch === '-' && line[index + 1] === ' ';
   }
   return line;
+}
+
+function isQuote(ch: string | undefined): boolean {
+  return ch === '"' || ch === "'";
+}
+
+/** Index just past the quoted scalar that opens at `start`. */
+function quotedEnd(text: string, start: number): number {
+  const quote = text[start];
+  for (let index = start + 1; index < text.length; index += 1) {
+    const ch = text[index];
+    if (ch === '\\' && quote === '"') index += 1;
+    else if (ch === quote) {
+      if (quote === "'" && text[index + 1] === "'") index += 1;
+      else return index + 1;
+    }
+  }
+  return text.length;
 }
 
 function leadingSpaces(line: string): number {

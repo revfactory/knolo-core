@@ -188,6 +188,47 @@ test('cortex writes are immutable and append-only', () => {
   assert.equal(forgotten.cortex.memories.length, 0);
 });
 
+test('remember keeps every different memory written in the same millisecond', () => {
+  const inputs = [
+    { kind: 'note', text: 'Kickoff done', namespace: 'project.beta' },
+    { kind: 'note', text: 'Kickoff done', namespace: 'project.alpha' },
+    { kind: 'note', text: 'Kickoff done', source: 'minutes' },
+    { kind: 'note', text: 'C++ build' },
+    { kind: 'note', text: 'C# build' },
+  ];
+  let cortex = createCortex({ actor: 'alice', now: () => 1_000 });
+  const returned = [];
+  for (const input of inputs) {
+    const written = remember(cortex, input);
+    returned.push(written.memory);
+    cortex = written.cortex;
+  }
+  assert.equal(new Set(returned.map((memory) => memory.id)).size, inputs.length);
+  assert.deepEqual(returned.map((memory) => memory.ts), [1_000, 1_001, 1_002, 1_000, 1_001]);
+  // Each returned memory is the stored one, also after a round trip.
+  for (const memories of [
+    cortex.memories,
+    applyMemoryLog(deserializeMemoryLog(serializeMemoryLog(cortex.log))),
+  ]) {
+    assert.equal(memories.length, inputs.length);
+    for (const memory of returned) {
+      assert.deepEqual(memories.find((stored) => stored.id === memory.id), memory);
+    }
+  }
+
+  // Writing the same memories again adds nothing.
+  for (const input of inputs) cortex = remember(cortex, input).cortex;
+  assert.deepEqual(cortex.memories.map((memory) => memory.id).sort(), returned.map((memory) => memory.id).sort());
+});
+
+test('remember recognizes a stored memory whose fields were not normalized', () => {
+  const input = { kind: 'note', text: 'Kickoff done', namespace: 'Team.A' };
+  const { op } = remember(createCortex({ actor: 'alice', now: () => 1_000 }), input);
+  const log = { version: 1, ops: [{ ...op, memory: { ...op.memory, namespace: ' Team.A ' } }] };
+  const { cortex } = remember(createCortex({ actor: 'alice', now: () => 1_000, log }), input);
+  assert.deepEqual(cortex.memories.map(({ ts, namespace }) => [ts, namespace]), [[1_000, 'team.a']]);
+});
+
 test('recall ranks lexical and metadata signals deterministically', () => {
   const cortex = createCortex({ actor: 'alice', now: makeClock() });
   const plain = remember(cortex, {
@@ -312,4 +353,47 @@ test('memory adapter emits deterministic claim graph ops', () => {
   );
   assert.ok(graph.edges.some((edge) => edge.p === 'mentions'));
   assert.ok(graph.edges.some((edge) => edge.p === 'references'));
+});
+
+test('syncing memory logs again does not store shared operations twice', () => {
+  const now = makeClock();
+  const alice = remember(createCortex({ actor: 'alice', now }), {
+    kind: 'note',
+    text: 'Deploys are frozen on Fridays.',
+    labels: ['ops'],
+  });
+  const bob = remember(createCortex({ actor: 'bob', now }), {
+    kind: 'note',
+    text: 'The staging database moved.',
+  });
+  const send = (log) => deserializeMemoryLog(serializeMemoryLog(log));
+
+  let aliceLog = alice.cortex.log;
+  let bobLog = bob.cortex.log;
+  for (let round = 0; round < 3; round += 1) {
+    aliceLog = mergeMemoryLogs(aliceLog, send(bobLog));
+    bobLog = mergeMemoryLogs(bobLog, send(aliceLog));
+  }
+  assert.equal(aliceLog.ops.length, 2);
+  assert.deepEqual(serializeMemoryLog(bobLog), serializeMemoryLog(aliceLog));
+  assert.deepEqual(
+    applyMemoryLog(aliceLog).map((memory) => memory.text),
+    ['Deploys are frozen on Fridays.', 'The staging database moved.']
+  );
+
+  // Different operations at the same time by the same actor are all kept.
+  const label = (labels) =>
+    appendMemoryOp(createMemoryLog(), {
+      op: 'label',
+      id: alice.memory.id,
+      labels,
+      ts: 2_000,
+      actor: 'bob',
+    });
+  const labels = mergeMemoryLogs(label(['urgent']), label(['release']));
+  assert.equal(labels.ops.length, 2);
+  assert.deepEqual(
+    applyMemoryLog(mergeMemoryLogs(aliceLog, labels))[0].labels,
+    ['ops', 'release', 'urgent']
+  );
 });

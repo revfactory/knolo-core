@@ -36,12 +36,19 @@ export function ngramSet(s: string, n = 5): Set<string> {
   ) {
     throw new RangeError('n-gram size must be a positive integer.');
   }
-  const t = normalize(s).trim();
+  const t = normalize(s);
   const out = new Set<string>();
-  if (!t) return out;
+  // Only blank text has no n-grams. Outer spaces stay: normalize() turns a final
+  // period into one, and stored V4 receipts replay a ranking that counts it.
+  if (!t.trim()) return out;
   const chars = Array.from(t);
   if (chars.length < n) {
     out.add(t);
+    return out;
+  }
+  if (chars.length === t.length) {
+    // No surrogate pairs: slices of the text are the same n-grams, much faster.
+    for (let i = 0; i <= t.length - n; i++) out.add(t.slice(i, i + n));
     return out;
   }
   for (let i = 0; i <= chars.length - n; i++) {
@@ -50,19 +57,23 @@ export function ngramSet(s: string, n = 5): Set<string> {
   return out;
 }
 
+function jaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 && b.size === 0) return 1;
+  let inter = 0;
+  for (const x of a) if (b.has(x)) inter++;
+  const uni = a.size + b.size - inter;
+  return uni ? inter / uni : 0;
+}
+
 export function jaccardFromSets(a: Set<string>, b: Set<string>): number {
   const snapA = snapshotRealStringSet(a);
   const snapB = snapshotRealStringSet(b);
   if (!snapA || !snapB) {
     throw new TypeError('Jaccard inputs must be Set instances.');
   }
-  if (snapA.size === 0 && snapB.size === 0) return 1;
-  let inter = 0;
-  for (const x of snapA) if (snapB.has(x)) inter++;
-  const uni = snapA.size + snapB.size - inter;
-  return uni ? inter / uni : 0;
+  return jaccard(snapA, snapB);
 }
 
 export function jaccard5(s1: string, s2: string): number {
-  return jaccardFromSets(ngramSet(s1, 5), ngramSet(s2, 5));
+  return jaccard(ngramSet(s1, 5), ngramSet(s2, 5));
 }

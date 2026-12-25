@@ -22,7 +22,7 @@ export {
   SIGNATURE_FORMAT,
 } from './constants.js';
 export { COMPOSITION_CODES, CompositionError } from './errors.js';
-export type { CompositionCode } from './errors.js';
+export type { CompositionCode, CompositionFailure } from './errors.js';
 export {
   assertCompositionRoot,
   compositionFileSetRoot,
@@ -34,18 +34,24 @@ export type {
   Availability,
   CompositionCreateInput,
   CompositionHost,
+  CompositionHostInput,
   CompositionMember,
+  CompositionMemberInput,
+  CompositionMemberStatus,
   CompositionPolicy,
+  CompositionPolicyInput,
   CompositionRecord,
+  CompositionRole,
   CompositionVerification,
   CompositionVerifyOptions,
   DomainPackIdentity,
   KarBinding,
   MemberKind,
   MemberMaterial,
+  PolicyEntry,
 } from './record.js';
 export { createBoundedExcerpt, parseExcerpt, verifyBoundedExcerpt } from './excerpt.js';
-export type { ExcerptRecord, ExcerptVerification } from './excerpt.js';
+export type { ExcerptObject, ExcerptRecord, ExcerptVerification } from './excerpt.js';
 export {
   attestationSignaturePayload,
   createCompositionAttestation,
@@ -54,6 +60,7 @@ export {
   withCompositionSignature,
 } from './attestation.js';
 export type {
+  AttestationSignature,
   AttestationStatement,
   AttestationSubject,
   AttestationVerification,
@@ -66,4 +73,10 @@ export {
   openComposedSession,
   queryComposedSession,
 } from './session.js';
-export type { ComposedQueryResult, ComposedSession } from './session.js';
+export type {
+  ComposedMemberView,
+  ComposedQueryInput,
+  ComposedQueryMemberResult,
+  ComposedQueryResult,
+  ComposedSession,
+} from './session.js';

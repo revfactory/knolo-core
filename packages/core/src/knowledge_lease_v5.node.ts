@@ -1,3 +1,4 @@
+import { ERROR_STACK } from './utils/error_stack.js';
 import {
   closeSync,
   fstatSync,
@@ -11,13 +12,14 @@ import {
   readFileSync,
   readlinkSync,
   renameSync,
-  rmSync,
   symlinkSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import { bindFilePath } from './store_path.node.js';
 import { randomUUID } from 'node:crypto';
+import { removeFileSync } from './durable_write.node.js';
 
 export type DurableKnowledgeWriterLeaseRecordV1 = {
   version: 1;
@@ -49,6 +51,9 @@ export type DurableKnowledgeWriterLeaseOptionsV1 = {
   publication?: 'auto' | 'symlink' | 'hardlink';
 };
 
+/** Tries before `acquire` gives up on a path that keeps changing hands. */
+const MAX_ACQUIRE_ATTEMPTS = 10;
+
 /**
  * A small, host-owned writer lease for a durable V5 image.
  *
@@ -75,19 +80,28 @@ export class DurableKnowledgeWriterLeaseV5 {
     const clock = snapped.now ?? Date.now;
     const now = validateNow(clock());
     const record = createRecord(snapped, now);
+    leasePath = bindFilePath(leasePath);
     mkdirSync(dirname(leasePath), { recursive: true });
 
     const publication = snapped.publication ?? 'auto';
-    let leaseFile: LeaseFileHandle;
-    try {
-      leaseFile = createLeaseFile(leasePath, record, publication);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      if (!snapped.recoverStale) {
-        throw leaseConflict(leasePath, readLeaseRecord(leasePath), now);
+    let leaseFile: LeaseFileHandle | undefined;
+    for (let attempt = 1; !leaseFile; attempt += 1) {
+      try {
+        leaseFile = createLeaseFile(leasePath, record, publication);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        let failure = error;
+        try {
+          if (!snapped.recoverStale) {
+            throw leaseConflict(leasePath, readLeaseRecord(leasePath), now);
+          }
+          recoverStaleWriterLeaseV5(leasePath, clock);
+        } catch (conflict) {
+          if (!leaseWentAway(conflict)) throw conflict;
+          failure = conflict;
+        }
+        if (attempt === MAX_ACQUIRE_ATTEMPTS) throw failure;
       }
-      recoverStaleWriterLeaseV5(leasePath, clock);
-      leaseFile = createLeaseFile(leasePath, record, publication);
     }
 
     return new DurableKnowledgeWriterLeaseV5(
@@ -163,7 +177,7 @@ export class DurableKnowledgeWriterLeaseV5 {
         throw new Error('V5 writer lease ownership was lost.');
       }
       unlinkSync(this.leasePath);
-      rmSync(this.recordPath, { force: true });
+      removeFileSync(this.recordPath);
     } finally {
       closeSync(this.recordFd);
       this.released = true;
@@ -231,7 +245,7 @@ export function recoverStaleWriterLeaseV5(
  */
 function removeRecordFile(filePath: string): void {
   if (process.platform !== 'win32') {
-    rmSync(filePath, { force: true });
+    removeFileSync(filePath);
     return;
   }
   const aside = `${filePath}.${randomUUID()}.removed`;
@@ -241,7 +255,7 @@ function removeRecordFile(filePath: string): void {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  rmSync(aside, { force: true });
+  removeFileSync(aside);
 }
 
 function createRecord(
@@ -282,7 +296,7 @@ function createLeaseFile(
     return { recordPath, recordFd };
   } catch (error) {
     closeSync(recordFd);
-    rmSync(recordPath, { force: true });
+    removeFileSync(recordPath);
     throw error;
   }
 }
@@ -428,6 +442,21 @@ function currentLeaseRecordPath(leasePath: string): string | undefined {
     throw new Error(`Malformed V5 writer lease: ${leasePath}.`);
   }
   return recordPath;
+}
+
+/**
+ * True when the lease that refused this writer was released before it could be
+ * read. Windows reports EPERM or EBUSY while the released name is being deleted.
+ */
+function leaseWentAway(error: unknown): boolean {
+  let code: unknown;
+  try {
+    code = (error as NodeJS.ErrnoException).code;
+  } catch {
+    return false; // The host's clock can throw anything.
+  }
+  if (code === 'ENOENT') return true;
+  return process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY');
 }
 
 function readLeaseRecord(
@@ -594,10 +623,6 @@ const BOOLEAN_VALUE_OF = Boolean.prototype.valueOf;
 const BIGINT_VALUE_OF = BigInt.prototype.valueOf;
 const SYMBOL_VALUE_OF = Symbol.prototype.valueOf;
 const PROMISE_THEN = Promise.prototype.then;
-const ERROR_STACK = Object.getOwnPropertyDescriptor(
-  Error.prototype,
-  'stack'
-)?.get;
 
 function hasIntrinsicSlot(
   fn: Function | undefined,

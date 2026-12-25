@@ -21,7 +21,7 @@ Committed graph  = compiler output that frozen KAR already evaluates
 
 A pack does not contain customer evidence, and it does not own Knowledge Image bytes. Fixtures are tests. They are stored beside the pack and they are excluded from `DomainPackRoot`.
 
-Schema: [`ceg-domain-v1.schema.json`](../../schemas/experimental/kar/ceg-domain-v1.schema.json).
+Schema: [`ceg-domain-v1.schema.json`](../../schemas/experimental/kar/ceg-domain-v1.schema.json). It describes the whole pack, after the files in `rules/` and `plans/` are added to `domain.yaml`. `version` is a short token or a whole number.
 
 ## Directory
 
@@ -83,6 +83,36 @@ A pack must stay portable. Identifiers, descriptions, phrases, and relation symb
 A plan template is convenience. `instantiatePlanTemplate(pack, name)` rewrites a supplied anchor `concept` into the frozen node id and then calls `validatePlan`. The developer selects the template. The mappings are not KAR defaults.
 
 Contracts ships `balanced-review`, `support-only`, `termination-review`, `amendment-review`, `qualification-review`, `authority-review`, and `showcase-review`. Policy ships `compliance-review`, `exception-review`, and `current-policy`. Operations ships `procedure-review`, `exception-review`, and `current-procedure`.
+
+## Fixtures
+
+A fixture is one JSON file in `fixtures/`: a few small documents and what the pack must produce from them. This one belongs to [`domains/contracts`](../../domains/contracts):
+
+```json
+{
+  "id": "amendment",
+  "documents": [
+    {
+      "source": "amendment.md",
+      "text": "Agreement\nThe amendment supersedes the agreement.\n",
+      "meta": { "type": "contract" }
+    }
+  ],
+  "expect": {
+    "concepts": ["agreement", "amendment"],
+    "relations": [{ "from": "amendment", "type": "supersedes", "to": "agreement" }],
+    "bindings": [{ "concept": "agreement", "source": "amendment.md", "requirements": ["amendment-effect"] }],
+    "diagnosticCodes": [],
+    "kar": {
+      "template": "amendment-review",
+      "proposition": "Does the amendment supersede the agreement?",
+      "status": "SATISFIED"
+    }
+  }
+}
+```
+
+Every field of `expect` is optional, and one that is left out is not checked. A list must match completely, and a binding also lists `authority`, `validFrom`, and `validUntil` when the pack sets them. A field with another name fails the fixture, for example with `unknown field expect.concept`.
 
 ## Bounds
 

@@ -1,5 +1,5 @@
 import { canonicalCbor, decodeCanonicalCbor, digestBytes, digestDomain, type CborValue, type Digest } from './knowledge_image_v5.js';
-import type { KnowledgeQueryPlanV1, KnowledgeQueryResultV1, KnowledgeTextQueryV1 } from './knowledge_query_v5.js';
+import { omitUndefinedPlanFields, type KnowledgeQueryPlanV1, type KnowledgeQueryResultV1, type KnowledgeTextQueryV1 } from './knowledge_query_v5.js';
 
 export type KnowledgeQueryHistoryEntryV1 = {
   version: 1;
@@ -24,6 +24,29 @@ export function createKnowledgeQueryHistoryV5(): KnowledgeQueryHistoryV1 {
 
 export function appendKnowledgeQueryHistoryV5(history: KnowledgeQueryHistoryV1, result: KnowledgeQueryResultV1, at: number): KnowledgeQueryHistoryV1 {
   verifyKnowledgeQueryHistoryV5(history);
+  return rebuild({ version: 1, entries: [...history.entries, createEntry(history, result, at)] });
+}
+
+/**
+ * Internal. Appends to a history that was verified before and that nobody but
+ * the caller can reach, such as the one a durable store holds. Only the new
+ * entry is checked. It is read back from its canonical bytes, so it shares no
+ * object with `result`.
+ */
+export function appendToOwnedKnowledgeQueryHistoryV5(
+  history: KnowledgeQueryHistoryV1,
+  result: KnowledgeQueryResultV1,
+  at: number
+): KnowledgeQueryHistoryV1 {
+  const bytes = canonicalCbor(entryToCbor(createEntry(history, result, at)));
+  const entry = asEntry(normalizeCbor(decodeCanonicalCbor(bytes)));
+  // Reading drops plan fields that the format does not know, and a getter in
+  // `result` can answer differently on each read. So check what was read back.
+  verifyEntryRoots(entry);
+  return rebuild({ version: 1, entries: [...history.entries, entry] });
+}
+
+function createEntry(history: KnowledgeQueryHistoryV1, result: KnowledgeQueryResultV1, at: number): KnowledgeQueryHistoryEntryV1 {
   validateAt(at);
   if (
     !isPlainObject(result) ||
@@ -35,15 +58,15 @@ export function appendKnowledgeQueryHistoryV5(history: KnowledgeQueryHistoryV1, 
   ) {
     throw new Error('Malformed V5 query result for history.');
   }
-  const plan = own(result, 'plan') as KnowledgeQueryPlanV1;
-  validatePlan(plan);
+  const givenPlan = own(result, 'plan') as KnowledgeQueryPlanV1;
+  validatePlan(givenPlan);
+  const plan = omitUndefinedPlanFields(givenPlan);
   const expectedPlanRoot = digestDomain('query-plan', canonicalCbor(plan as unknown as CborValue));
   if (result.planRoot !== expectedPlanRoot) throw new Error('V5 query history plan root mismatch.');
   const previous = history.entries[history.entries.length - 1];
   if (previous && at < previous.at) throw new Error('V5 query history time cannot move backwards.');
   const body = { at, plan, planRoot: result.planRoot, resultRoot: result.resultRoot, sequence: history.entries.length + 1, stateRoot: result.stateRoot, version: 1 as const };
-  const entry: KnowledgeQueryHistoryEntryV1 = { ...body, entryRoot: digestDomain('query-history-entry', canonicalCbor(body as unknown as CborValue)) };
-  return rebuild({ version: 1, entries: [...history.entries, entry] });
+  return { ...body, entryRoot: digestDomain('query-history-entry', canonicalCbor(body as unknown as CborValue)) };
 }
 
 export function verifyKnowledgeQueryHistoryV5(history: KnowledgeQueryHistoryV1): void {
@@ -76,16 +99,28 @@ export function verifyKnowledgeQueryHistoryV5(history: KnowledgeQueryHistoryV1):
       throw new Error('Malformed V5 query history entry.');
     }
     validatePlan(entry.plan);
-    if (digestDomain('query-plan', canonicalCbor(entry.plan as unknown as CborValue)) !== entry.planRoot) throw new Error('V5 query history plan root mismatch.');
-    const body = { at: entry.at, plan: entry.plan, planRoot: entry.planRoot, resultRoot: entry.resultRoot, sequence: entry.sequence, stateRoot: entry.stateRoot, version: 1 as const };
-    if (digestDomain('query-history-entry', canonicalCbor(body as unknown as CborValue)) !== entry.entryRoot) throw new Error('V5 query history entry root mismatch.');
+    verifyEntryRoots(entry);
     previousAt = entry.at;
   }
   if (history.historyRoot !== computeHistoryRoot(history)) throw new Error('V5 query history root mismatch.');
 }
 
+function verifyEntryRoots(entry: KnowledgeQueryHistoryEntryV1): void {
+  const plan = omitUndefinedPlanFields(entry.plan);
+  if (digestDomain('query-plan', canonicalCbor(plan as unknown as CborValue)) !== entry.planRoot) throw new Error('V5 query history plan root mismatch.');
+  const body = { at: entry.at, plan, planRoot: entry.planRoot, resultRoot: entry.resultRoot, sequence: entry.sequence, stateRoot: entry.stateRoot, version: 1 as const };
+  if (digestDomain('query-history-entry', canonicalCbor(body as unknown as CborValue)) !== entry.entryRoot) throw new Error('V5 query history entry root mismatch.');
+}
+
 export function serializeKnowledgeQueryHistoryV1(history: KnowledgeQueryHistoryV1): Uint8Array {
   verifyKnowledgeQueryHistoryV5(history);
+  return encodeOwnedKnowledgeQueryHistoryV1(history);
+}
+
+/** Internal. The bytes of a history that was verified before and that nobody but the caller can reach. */
+export function encodeOwnedKnowledgeQueryHistoryV1(
+  history: KnowledgeQueryHistoryV1
+): Uint8Array {
   return canonicalCbor(historyToCbor(history));
 }
 
@@ -97,14 +132,14 @@ export function deserializeKnowledgeQueryHistoryV1(bytes: Uint8Array): Knowledge
   if (!isDenseArray(entriesValue)) throw new Error('Malformed V5 query history entries.');
   const history: KnowledgeQueryHistoryV1 = { version: asNumber(own(record, 'version')) as 1, entries: entriesValue.map(asEntry), historyRoot: asDigest(own(record, 'historyRoot')) };
   verifyKnowledgeQueryHistoryV5(history);
-  if (!bytesEqual(serializeKnowledgeQueryHistoryV1(history), bytes)) throw new Error('Non-canonical V5 query history.');
+  if (!bytesEqual(encodeOwnedKnowledgeQueryHistoryV1(history), bytes)) throw new Error('Non-canonical V5 query history.');
   return history;
 }
 
 function rebuild(history: Omit<KnowledgeQueryHistoryV1, 'historyRoot'>): KnowledgeQueryHistoryV1 { const next = { version: 1 as const, entries: history.entries.map((entry) => ({ ...entry })) }; return { ...next, historyRoot: computeHistoryRoot(next) }; }
 function computeHistoryRoot(history: Pick<KnowledgeQueryHistoryV1, 'version' | 'entries'>): Digest { return digestDomain('query-history', canonicalCbor({ entries: history.entries.map(entryToCbor), version: history.version } as unknown as CborValue)); }
 function historyToCbor(history: KnowledgeQueryHistoryV1): CborValue { return { entries: history.entries.map(entryToCbor), historyRoot: history.historyRoot, version: history.version }; }
-function entryToCbor(entry: KnowledgeQueryHistoryEntryV1): CborValue { return { at: entry.at, entryRoot: entry.entryRoot, plan: entry.plan as unknown as CborValue, planRoot: entry.planRoot, resultRoot: entry.resultRoot, sequence: entry.sequence, stateRoot: entry.stateRoot, version: entry.version }; }
+function entryToCbor(entry: KnowledgeQueryHistoryEntryV1): CborValue { return { at: entry.at, entryRoot: entry.entryRoot, plan: omitUndefinedPlanFields(entry.plan) as unknown as CborValue, planRoot: entry.planRoot, resultRoot: entry.resultRoot, sequence: entry.sequence, stateRoot: entry.stateRoot, version: entry.version }; }
 function asEntry(value: unknown): KnowledgeQueryHistoryEntryV1 { const entry = asRecord(value); return { version: asNumber(own(entry, 'version')) as 1, sequence: asNumber(own(entry, 'sequence')), at: asNumber(own(entry, 'at')), stateRoot: asDigest(own(entry, 'stateRoot')), plan: asPlan(own(entry, 'plan') as CborValue | undefined), planRoot: asDigest(own(entry, 'planRoot')), resultRoot: asDigest(own(entry, 'resultRoot')), entryRoot: asDigest(own(entry, 'entryRoot')) }; }
 function asPlan(value: CborValue | undefined): KnowledgeQueryPlanV1 {
   const plan = asRecord(value as CborValue);
@@ -141,7 +176,7 @@ function asPlan(value: CborValue | undefined): KnowledgeQueryPlanV1 {
   validatePlan(result);
   return result;
 }
-function asTextQuery(value: CborValue | undefined): KnowledgeTextQueryV1 { const textQuery = asRecord(value as CborValue); const mode = asString(own(textQuery, 'mode')); const rank = asString(own(textQuery, 'rank')); if (mode !== 'all' && mode !== 'any' && mode !== 'partial') throw new Error('Malformed V5 query history text query.'); if (rank !== 'id' && rank !== 'relevance') throw new Error('Malformed V5 query history text query.'); const terms = own(textQuery, 'terms'); if (!isDenseArray(terms)) throw new Error('Malformed V5 query history text query.'); return { mode, rank, terms: terms.map((term) => { const item = asRecord(term); const phrase = own(item, 'phrase'); if (typeof phrase !== 'boolean') throw new Error('Malformed V5 query history text query term.'); const text = asString(own(item, 'text')); if (!text) throw new Error('Malformed V5 query history text query term.'); return { phrase, text }; }) }; }
+function asTextQuery(value: CborValue | undefined): KnowledgeTextQueryV1 { const textQuery = asRecord(value as CborValue); const mode = asString(own(textQuery, 'mode')); const rank = asString(own(textQuery, 'rank')); if (mode !== 'all' && mode !== 'any' && mode !== 'partial') throw new Error('Malformed V5 query history text query.'); if (rank !== 'id' && rank !== 'relevance') throw new Error('Malformed V5 query history text query.'); const terms = own(textQuery, 'terms'); if (!isDenseArray(terms)) throw new Error('Malformed V5 query history text query.'); return { mode, rank, terms: terms.map((term) => { const item = asRecord(term); const phrase = own(item, 'phrase'); if (typeof phrase !== 'boolean') throw new Error('Malformed V5 query history text query term.'); const text = asString(own(item, 'text')); if (!text) throw new Error('Malformed V5 query history text query term.'); const substring = own(item, 'substring'); if (substring === undefined) return { phrase, text }; if (substring !== true) throw new Error('Malformed V5 query history text query term.'); return { phrase, text, substring }; }) }; }
 function validatePlan(plan: KnowledgeQueryPlanV1): void {
   if (
     !isPlainObject(plan) ||
@@ -181,7 +216,7 @@ function validatePlan(plan: KnowledgeQueryPlanV1): void {
     for (let i = 0; i < terms.length; i += 1) {
       if (!hasOwn(terms, i)) throw new Error('Malformed V5 query history text query.');
       const term = terms[i];
-      if (!isPlainObject(term) || typeof own(term, 'text') !== 'string' || (own(term, 'text') as string).length === 0 || typeof own(term, 'phrase') !== 'boolean') throw new Error('Malformed V5 query history text query.');
+      if (!isPlainObject(term) || typeof own(term, 'text') !== 'string' || (own(term, 'text') as string).length === 0 || typeof own(term, 'phrase') !== 'boolean' || ![undefined, true].includes(own(term, 'substring') as true | undefined)) throw new Error('Malformed V5 query history text query.');
     }
   }
 }

@@ -28,6 +28,7 @@ https.get = rejectNetwork;
 
 const { knoloTools, loadKnoloOpenAIAgentsConfigFile } =
   await import('../dist/index.js');
+const { Agent, RunContext } = await import('@openai/agents');
 
 const encoder = new TextEncoder();
 const readToolNames = [
@@ -319,6 +320,30 @@ test('read tools search a fixture and fail closed', async () => {
   assert.equal(networkCalls, 0);
 });
 
+test('the documented agent setup gives an agent every read tool', async () => {
+  const { config } = await fixture();
+  const AsyncFunction = (async () => {}).constructor;
+  for (const doc of [
+    '../README.md',
+    '../../../docs/integrations/openai-agents.md',
+  ]) {
+    const text = await readFile(new URL(doc, import.meta.url), 'utf8');
+    const sample = [...text.matchAll(/^```js\n(.*?)^```$/gms)]
+      .map((match) => match[1])
+      .find((code) => code.includes("from '@knolo/openai-agents'"));
+    assert.ok(sample, doc);
+    const body = sample.replace(/^import .*\n/gm, '');
+    const agent = await new AsyncFunction(
+      'Agent',
+      'knoloTools',
+      'config',
+      `${body}\nreturn agent;`
+    )(Agent, knoloTools, config);
+    const offered = await agent.getAllTools(new RunContext());
+    assert.deepEqual(offered.map((tool) => tool.name).sort(), readToolNames);
+  }
+});
+
 test('config file errors use the adapter wording', async () => {
   await assert.rejects(
     () => loadKnoloOpenAIAgentsConfigFile('knolo-mcp.json'),
@@ -347,6 +372,43 @@ test('config file errors use the adapter wording', async () => {
       );
       return true;
     }
+  );
+});
+
+test('a knolo-mcp.json with sessionId and autoRebuild loads without using them', async () => {
+  const { config, root } = await fixture();
+  const marker = path.join(root, 'rebuilt');
+  const configPath = path.join(root, 'knolo-mcp.json');
+  const autoRebuild = {
+    command: process.execPath,
+    args: ['-e', `require('fs').writeFileSync(${JSON.stringify(marker)}, '')`],
+    timeoutMs: 60000,
+  };
+  await writeFile(
+    configPath,
+    JSON.stringify({ ...config, sessionId: 'team-chat', autoRebuild })
+  );
+  const tools = await knoloTools(
+    await loadKnoloOpenAIAgentsConfigFile(configPath)
+  );
+  const search = await tools.knolo_search.invoke(
+    {},
+    JSON.stringify({ query: 'enterprise refunds' })
+  );
+  await tools.knolo_status.invoke({}, '{}');
+  assert.match(search.hits[0].excerpt, /Annual enterprise refunds/);
+  const receipt = JSON.parse(
+    await readFile(
+      path.join(root, 'audit', `${search.receipts[0].receiptId}.json`),
+      'utf8'
+    )
+  );
+  assert.deepEqual(receipt.caller, { agentId: 'mcp' });
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+
+  await assert.rejects(
+    () => knoloTools({ ...config, autoRebuild: { command: 'node' } }),
+    /^Error: IMAGE_INVALID: Knolo config is invalid: autoRebuild\.args/
   );
 });
 

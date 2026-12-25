@@ -19,6 +19,7 @@ import {
   syncResponseRootV1,
   syncSummaryRootV1,
   KnowledgeSyncReplayCacheV1,
+  verifyKnowledgeSyncExchangeV5,
   verifyKnowledgeSyncExchangeWithEd25519,
   verifyKnowledgeSyncRequestV5,
   verifyKnowledgeSyncRequestV5Async,
@@ -116,6 +117,24 @@ test('V5 signed sync request/response exchange is root-bound and fail-closed', a
   corruptWire[corruptWire.length - 1] ^= 1;
   await assert.rejects(() => exchangeKnowledgeSyncOverTransportWithEd25519(request, keyring, failedTransportCache, { request: () => corruptWire }, 150, webcrypto));
   assert.equal(failedTransportCache.size, 0);
+
+  // The peer signs its response while the request is in flight.
+  let time = 150;
+  const later = await signKnowledgeSyncResponseWithEd25519(
+    createKnowledgeSyncResponseV1({ ...responseUnsigned, request, issuedAt: 160 }), peer.pair.privateKey, webcrypto);
+  const laterTransport = { request: () => { time = 170; return encodeKnowledgeSyncResponseV1(later); } };
+  const clockCache = new KnowledgeSyncReplayCacheV1();
+  await assert.rejects(() => exchangeKnowledgeSyncOverTransportWithEd25519(request, keyring, clockCache, laterTransport, 150, webcrypto), /validity window/i);
+  time = 150;
+  await exchangeKnowledgeSyncOverTransportWithEd25519(request, keyring, clockCache, laterTransport, () => time, webcrypto);
+  assert.equal(clockCache.size, 1);
+
+  // The keys are checked at the times that the messages were checked at.
+  let reads = 0;
+  const alternating = () => (reads++ % 2 === 0 ? 170 : NaN);
+  const revoked = { ...keyring, keys: keyring.keys.map((key) => ({ ...key, revokedAt: 120 })) };
+  await assert.rejects(() => exchangeKnowledgeSyncOverTransportWithEd25519(request, revoked, new KnowledgeSyncReplayCacheV1(), laterTransport, alternating, webcrypto), /signature|validity window/i);
+  assert.equal(reads, 1);
 });
 
 test('V5 sync replay cache fails closed at capacity and prunes expired entries', () => {
@@ -465,4 +484,69 @@ test('V5 sync request and response verification require strict boolean true from
   verifyKnowledgeSyncResponseV5(request, response, { now: 150, resolveKey: () => peer.publicKey, verifySignature: () => true });
   await verifyKnowledgeSyncRequestV5Async(request, { now: 150, resolveKey: () => local.publicKey, verifySignature: async () => true });
   await verifyKnowledgeSyncResponseV5Async(request, response, { now: 150, resolveKey: () => peer.publicKey, verifySignature: async () => true });
+});
+
+test('V5 sync verification calls resolveKey and verifySignature on their own options', async () => {
+  const keyringRoot = 'sha256-' + 'a'.repeat(64);
+  const image = createKnowledgeImageV5({
+    objects: [
+      { kind: 'metadata', bytes: new TextEncoder().encode('base'), meta: {} },
+    ],
+  });
+  const summary = createKnowledgeSyncSummaryV1(image, keyringRoot);
+  const message = {
+    version: 1,
+    summary,
+    algorithm: 'test',
+    keyringRoot,
+    issuedAt: 100,
+    expiresAt: 300,
+  };
+  const request = createKnowledgeSyncRequestV1({
+    ...message,
+    kind: 'sync-request',
+    sender: 'local',
+    wantObjectIds: [],
+    wantEventIds: [],
+    nonce: Uint8Array.from([1]),
+  });
+  request.signature = Uint8Array.from([1]);
+  const response = createKnowledgeSyncResponseV1({
+    ...message,
+    request,
+    kind: 'sync-response',
+    responder: 'peer',
+    relation: 'equal',
+    objectIds: [],
+    eventIds: [],
+  });
+  response.signature = Uint8Array.from([2]);
+  const host = () => ({
+    now: 150,
+    expectedKeyringRoot: keyringRoot,
+    replayCache: new KnowledgeSyncReplayCacheV1(),
+    keys: new Map([
+      ['local', Uint8Array.from([1])],
+      ['peer', Uint8Array.from([2])],
+    ]),
+    verified: 0,
+    resolveKey(principal) {
+      return this.keys.get(principal);
+    },
+    verifySignature(_algorithm, key, _message, signature) {
+      this.verified += 1;
+      return key[0] === signature[0];
+    },
+  });
+
+  const direct = host();
+  verifyKnowledgeSyncRequestV5(request, direct);
+  await verifyKnowledgeSyncRequestV5Async(request, direct);
+  verifyKnowledgeSyncResponseV5(request, response, direct);
+  await verifyKnowledgeSyncResponseV5Async(request, response, direct);
+  assert.equal(direct.verified, 4);
+
+  const exchange = host();
+  verifyKnowledgeSyncExchangeV5(request, response, exchange);
+  assert.equal(exchange.verified, 2);
 });

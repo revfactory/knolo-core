@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
-import { buildClaimGraph } from '../dist/index.js';
+import { buildClaimGraph, buildPack, mountPack, query } from '../dist/index.js';
 
 function makeArgumentsObject() {
   return (function () {
@@ -46,6 +46,57 @@ test('buildClaimGraph snapshots doc fields once to prevent multi-read getter TOC
   assert.ok(graph.edges.some((edge) => edge.p === 'is'));
 });
 
+test('buildClaimGraph reads a definition below a heading and over a wrapped line', () => {
+  const claims = (text) => {
+    const graph = buildClaimGraph([{ id: 'd1', text }]);
+    const labels = new Map(graph.nodes.map((node) => [node.id, node.label]));
+    return graph.edges
+      .filter((edge) => edge.p === 'is')
+      .map((edge) => `${labels.get(edge.from)} -> ${labels.get(edge.to)}`)
+      .sort();
+  };
+  const refund = 'a refund -> a payment back to the customer';
+  for (const eol of ['\n', '\r\n']) {
+    for (const lines of [
+      ['A refund is a payment back to the customer.'],
+      ['# Refunds', '', 'A refund is a payment back to the customer.'],
+      ['# Refunds', 'A refund is a payment back to the customer.'],
+      ['Refunds', '=======', 'A refund is a payment back to the customer.'],
+      ['Read this first:', '', 'A refund is a payment back to the customer.'],
+      [
+        '| Term |',
+        '| --- |',
+        '',
+        'A refund is a payment back to the customer.',
+      ],
+      [
+        '```sh',
+        'npm ci',
+        '```',
+        '',
+        'A refund is a payment back to the customer.',
+      ],
+      ['A refund is a payment back', 'to the customer.'],
+      ['# Refunds', '', 'A refund is a payment', '  back to the', 'customer.'],
+    ]) {
+      assert.deepEqual(
+        claims(lines.join(eol)),
+        [refund],
+        JSON.stringify(lines)
+      );
+    }
+    // A claim does not go on in another block, and lines of code are not joined.
+    for (const lines of [
+      ['A refund is a payment', '', 'back to the customer.'],
+      ['A refund is a payment', '- back to the customer.'],
+      ['A refund is a payment', '# Back to the customer.'],
+      ['```', 'A refund is a payment', 'back to the customer.', '```'],
+    ]) {
+      assert.deepEqual(claims(lines.join(eol)), [], JSON.stringify(lines));
+    }
+  }
+});
+
 test('buildClaimGraph rejects invalid maxEdgesPerDoc instead of dropping edges on NaN', () => {
   const docs = [
     { id: 'd1', text: 'Alpha is deterministic. See [Link](target).' },
@@ -73,6 +124,42 @@ test('buildClaimGraph rejects invalid maxEdgesPerDoc instead of dropping edges o
     maxEdgesPerDoc: 1,
   });
   assert.equal(buildClaimGraph(docs, nullProtoOpts).edges.length, 1);
+});
+
+test('buildClaimGraph ends a heading definition at the next heading', () => {
+  const definitions = (lines, eol) => {
+    const graph = buildClaimGraph([{ id: 'd1', text: lines.join(eol) }]);
+    const labels = new Map(graph.nodes.map((node) => [node.id, node.label]));
+    return graph.edges
+      .filter((edge) => edge.p === 'defined_as')
+      .map((edge) => `${labels.get(edge.from)} -> ${labels.get(edge.to)}`)
+      .sort();
+  };
+  const privacy = ['', '## Privacy', '', 'We store the email address.'];
+  for (const eol of ['\n', '\r\n']) {
+    assert.deepEqual(
+      definitions(
+        ['## Refunds', '', '- in 14 days', '- by bank', ...privacy],
+        eol
+      ),
+      [
+        'privacy -> we store the email address',
+        'refunds -> - in 14 days - by bank',
+      ]
+    );
+    assert.deepEqual(
+      definitions(
+        ['## Refunds', '', '```sh', 'refund', '# all', '```', ...privacy],
+        eol
+      ).at(-1),
+      'refunds -> sh refund all'
+    );
+    // A heading directly below still gives its text to the heading above.
+    assert.deepEqual(definitions(['# Policies', ...privacy], eol), [
+      'policies -> privacy we store the email address',
+      'privacy -> we store the email address',
+    ]);
+  }
 });
 
 test('buildClaimGraph rejects non-plain, exotic, sparse, and mutating inputs without instanceof Error', () => {
@@ -139,6 +226,36 @@ test('buildClaimGraph rejects non-plain, exotic, sparse, and mutating inputs wit
   );
 });
 
+test('buildClaimGraph reads a definition in a Markdown list like a paragraph', () => {
+  const graphOf = (text) => buildClaimGraph([{ id: 'glossary', text }]);
+  const expected = graphOf('Rustup is an installer.\n\nCargo is a build tool.');
+  assert.deepEqual(expected.nodes.map((node) => node.label).sort(), [
+    'a build tool',
+    'an installer',
+    'cargo',
+    'rustup',
+  ]);
+
+  for (const [first, second] of [
+    ['-', '-'],
+    ['*', '*'],
+    ['+', '+'],
+    ['1.', '2.'],
+    ['1)', '2)'],
+  ]) {
+    for (const eol of ['\n', '\r\n']) {
+      const text = `${first} Rustup is an installer.${eol}${second} Cargo is a build tool.${eol}`;
+      assert.deepEqual(graphOf(text), expected, JSON.stringify(text));
+    }
+  }
+
+  // A pronoun is not a subject, in a list or in a paragraph.
+  assert.deepEqual(graphOf('- It is an installer.').edges, []);
+  // A hyphen that belongs to the word stays.
+  const flag = graphOf('-Xmx is a JVM flag.');
+  assert.ok(flag.nodes.some((node) => node.label === '-xmx'));
+});
+
 test('buildClaimGraph preserves whole surrogate pairs when truncating heading definition sentences', () => {
   const prefix = 'a'.repeat(198);
   const text = `# Topic\n${prefix}🚀 tail text here.`;
@@ -165,6 +282,43 @@ test('buildClaimGraph preserves whole surrogate pairs when truncating heading de
   }
 });
 
+test('buildClaimGraph reads an is/are subject in any alphabet', async () => {
+  const isEdges = (text) => {
+    const graph = buildClaimGraph([{ id: 'd1', text }]);
+    const labels = new Map(graph.nodes.map((node) => [node.id, node.label]));
+    return graph.edges
+      .filter((edge) => edge.p === 'is')
+      .map((edge) => `${labels.get(edge.from)} -> ${labels.get(edge.to)}`);
+  };
+  for (const [subject, label] of [
+    ['Sao Paulo', 'sao paulo'],
+    ['São Paulo', 'sao paulo'],
+    ['São Paulo'.normalize('NFD'), 'sao paulo'],
+    ['The naïve method', 'the naive method'],
+    ['Übergrößen', 'ubergroßen'],
+    ['Москва', 'москва'],
+    ['北京', '北京'],
+  ]) {
+    assert.deepEqual(isEdges(`${subject} is large. More text.`), [
+      `${label} -> large`,
+    ]);
+  }
+  assert.deepEqual(isEdges('São Paulo é grande. Größe: is open.'), []);
+
+  // The new claim widens a query like the same claim in plain letters does.
+  const pack = await mountPack({
+    src: await buildPack([
+      { id: 'city', text: 'São Paulo is the largest city in Brazil.' },
+      { id: 'visa', text: 'Brazil issues a visa within ten days.' },
+    ]),
+  });
+  const hits = query(pack, 'são paulo', {
+    graph: { expand: true },
+    queryExpansion: { enabled: false },
+  });
+  assert.deepEqual(hits.map((hit) => hit.source).sort(), ['city', 'visa']);
+});
+
 test('buildClaimGraph ends an is/are subject at the first verb', () => {
   const graph = buildClaimGraph([
     {
@@ -181,4 +335,62 @@ test('buildClaimGraph ends an is/are subject at the first verb', () => {
     'kafka -> fast and redis is faster',
     'paris -> a city that is in france',
   ]);
+});
+
+test('buildClaimGraph reads docs that are class instances or come from another realm', () => {
+  class Doc {
+    constructor(fields) {
+      Object.assign(this, fields);
+    }
+  }
+  class Page extends Doc {}
+
+  const fields = [
+    { id: 'd1', heading: 'Valve', text: 'A valve is part of the pump.' },
+    { id: 'd2', text: 'See [[Valve]] and [manual](https://example.com).' },
+  ];
+  const expected = buildClaimGraph(fields);
+  assert.ok(expected.edges.length > 0);
+
+  const sources = {
+    'class instances': fields.map((doc) => new Doc(doc)),
+    'instances of a derived class': fields.map((doc) => new Page(doc)),
+    'records of another realm': fields.map((doc) =>
+      vm.runInNewContext(`(${JSON.stringify(doc)})`)
+    ),
+  };
+  for (const [name, docs] of Object.entries(sources)) {
+    assert.deepEqual(buildClaimGraph(docs), expected, name);
+  }
+
+  class Inherited {
+    get text() {
+      return 'Knolo is verifiable.';
+    }
+  }
+  assert.throws(() => buildClaimGraph([new Inherited()]), /own string text/i);
+
+  const revoked = Proxy.revocable(new Doc(fields[0]), {});
+  revoked.revoke();
+  // Built-ins stay rejected without a prototype, or behind the one of a class.
+  class Tagged {
+    get [Symbol.toStringTag]() {
+      return 'Object';
+    }
+  }
+  const hidden = [null, Object.prototype, Doc.prototype].flatMap((prototype) =>
+    [
+      new WeakRef({}),
+      new FinalizationRegistry(() => {}),
+      new Map(),
+      new Date(0),
+    ].map((value) => Object.setPrototypeOf(value, prototype))
+  );
+  hidden.push(Object.setPrototypeOf(new Error('x'), Tagged.prototype));
+  for (const doc of [
+    revoked.proxy,
+    ...hidden.map((value) => Object.assign(value, fields[0])),
+  ]) {
+    assert.throws(() => buildClaimGraph([doc]), /must be a plain object/i);
+  }
 });

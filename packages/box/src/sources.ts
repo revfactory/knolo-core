@@ -28,7 +28,7 @@ export type IndexedChunk = {
 
 export type SkippedPath = {
   path: string;
-  reason: 'missing-root' | 'too-large' | 'unreadable-image';
+  reason: 'missing-root' | 'too-large' | 'unreadable-image' | 'unreadable-text';
 };
 
 export type ScopeCorpus = {
@@ -41,6 +41,7 @@ export type ScopeCorpus = {
 const FILE_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.markdown']);
 const PRIVATE_BUNDLED_SCOPES = new Set(['memory', 'transcripts']);
 const encoder = new TextEncoder();
+const MAX_NAMED_PLACES = 5;
 
 export async function digestScopeSources(input: {
   scope: BoxScopeName;
@@ -206,12 +207,18 @@ async function collectFiles(
   for (const root of config.scopes[scope].roots) {
     let realRoot: string;
     try {
-      const info = await lstat(root);
+      // Follow a root that is a symlink or Windows junction. The walk stays
+      // inside its real path, like a grokHome reached through a link.
+      const info = await stat(root);
       if (!info.isDirectory()) {
         skipped.push({ path: root, reason: 'missing-root' });
         continue;
       }
       realRoot = await realpath(root);
+      if (await linksToDenied(root, realRoot)) {
+        skipped.push({ path: root, reason: 'missing-root' });
+        continue;
+      }
     } catch {
       skipped.push({ path: root, reason: 'missing-root' });
       continue;
@@ -237,7 +244,11 @@ async function collectFiles(
   const chunks: IndexedChunk[] = [];
   const digest = createHash('sha256');
   for (const file of files) {
-    const text = await readFile(file.abs, 'utf8');
+    const text = decodeSourceText(await readFile(file.abs));
+    if (text === null) {
+      skipped.push({ path: file.source, reason: 'unreadable-text' });
+      continue;
+    }
     digest.update(file.key);
     digest.update('\0');
     digest.update(text);
@@ -274,6 +285,23 @@ async function collectFiles(
     sourceDigest: digest.digest('hex'),
     skipped,
   };
+}
+
+// Windows PowerShell 5.1 writes UTF-16 for `>` and Out-File. Read as UTF-8,
+// that text keeps a NUL between characters, so neither search nor the secret
+// check can match it. Other text that holds a NUL is binary or UTF-16/32
+// without a usable BOM: it is reported instead of indexed.
+function decodeSourceText(bytes: Buffer): string | null {
+  const utf16 =
+    bytes[0] === 0xff && bytes[1] === 0xfe
+      ? 'utf-16le'
+      : bytes[0] === 0xfe && bytes[1] === 0xff
+        ? 'utf-16be'
+        : null;
+  const text = utf16
+    ? new TextDecoder(utf16).decode(bytes)
+    : bytes.toString('utf8');
+  return text.includes('\0') ? null : text;
 }
 
 async function bundledSkillChunks(
@@ -365,12 +393,16 @@ async function collectTranscripts(config: BoxConfig): Promise<ScopeCorpus> {
   for (const root of config.scopes.transcripts.roots) {
     let realRoot: string;
     try {
-      const info = await lstat(root);
+      const info = await stat(root);
       if (!info.isDirectory()) {
         skipped.push({ path: root, reason: 'missing-root' });
         continue;
       }
       realRoot = await realpath(root);
+      if (await linksToDenied(root, realRoot)) {
+        skipped.push({ path: root, reason: 'missing-root' });
+        continue;
+      }
     } catch {
       skipped.push({ path: root, reason: 'missing-root' });
       continue;
@@ -670,6 +702,11 @@ async function resolveAllowedSidecar(
   return { realPath, size: info.size };
 }
 
+/** Like a link below a root, a linked root must not lead into a denied path. */
+async function linksToDenied(root: string, realRoot: string): Promise<boolean> {
+  return isDeniedPath(realRoot) && (await lstat(root)).isSymbolicLink();
+}
+
 function deniedResolvedPath(root: string, target: string): boolean {
   const relative = path.relative(root, target);
   return relative !== '' && isDeniedPath(relative);
@@ -696,29 +733,44 @@ function displayPath(
 }
 
 function assertNoSecrets(chunks: readonly IndexedChunk[]): void {
+  const rules = new Set<string>();
+  const places = new Set<string>();
   for (const chunk of chunks) {
     // Check both chunk text and citation/meta fields so build matches checkKnowledgePublishV5.
-    const candidateText = [
-      chunk.text,
+    const fields = joinText([
       chunk.scope,
       chunk.source,
       chunk.locator,
       chunk.when,
       chunk.agent,
-    ]
-      .filter(
-        (value): value is string =>
-          typeof value === 'string' && value.length > 0
-      )
-      .join('\n');
-    const matched = matchKnowledgePublishSecretsV5(candidateText);
-    if (matched.length > 0) {
-      throw new BoxError(
-        'BOX_SECRET',
-        `Indexed content matched a publish secret check (${matched.join(', ')}). No new image was written.`
-      );
-    }
+    ]);
+    const matched = matchKnowledgePublishSecretsV5(
+      joinText([chunk.text, fields])
+    );
+    if (matched.length === 0) continue;
+    for (const rule of matched) rules.add(rule);
+    // A path that holds the secret itself must not end up in the message.
+    places.add(
+      matchKnowledgePublishSecretsV5(fields).length > 0
+        ? `a file name or date in ${chunk.scope}`
+        : `${JSON.stringify(chunk.source)} (${chunk.locator})`
+    );
   }
+  if (places.size === 0) return;
+  const shown = [...places].slice(0, MAX_NAMED_PLACES).join(', ');
+  const more = places.size - MAX_NAMED_PLACES;
+  throw new BoxError(
+    'BOX_SECRET',
+    `Indexed content matched a publish secret check (${[...rules].join(', ')}). No new image was written. Found in ${shown}${more > 0 ? ` and ${more} more` : ''}.`
+  );
+}
+
+function joinText(values: readonly (string | undefined)[]): string {
+  return values
+    .filter(
+      (value): value is string => typeof value === 'string' && value.length > 0
+    )
+    .join('\n');
 }
 
 export function utf8(text: string): Uint8Array {

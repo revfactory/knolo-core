@@ -45,6 +45,8 @@ type Hit = {
   evidence: EvidenceObject;
   start: number;
   end: number;
+  /** End of the match itself. A captured date moves `end`, not this. */
+  cueEnd: number;
   excerpt: string;
   date?: string;
   authority?: number;
@@ -116,14 +118,16 @@ function produceRun(pack: DomainPackV1, catalog: EvidenceCatalog, limits: Produc
   const hits: Hit[] = [];
   for (const evidence of objects) {
     let ruleHits = 0;
+    const found: Hit[] = [];
     for (const rule of rules) {
       const matched = matchRule(rule, evidence, limits, diagnostics);
       if (matched.length > 0) ruleHits += 1;
-      hits.push(...matched);
+      found.push(...matched);
       if (ruleHits > limits.maxRulesPerEvidence) {
         return { ok: false, diagnostics: [diagnostic('error', 'CEG_PRODUCER_LIMIT', `evidence.${evidence.id}`, 'One evidence object matched too many rules.')] };
       }
     }
+    hits.push(...dropBorrowedDates(found, diagnostics));
   }
   const dates = new Map<string, { validFrom: Set<string>; validUntil: Set<string>; authority: Set<number> }>();
   for (const hit of hits) {
@@ -220,7 +224,8 @@ function matchRule(rule: DomainRule, evidence: EvidenceObject, limits: ProducerL
   else if (rule.patternMode === 'regex') hits = matchRegex(rule, evidence, cap, limits, diagnostics);
   else hits = matchExact(rule, evidence, cap, limits, diagnostics);
   if (!rule.headingContext) return hits;
-  return hits.filter((hit) => nearestHeading(hit.evidence.text, hit.start) === rule.headingContext);
+  const context = rule.headingContext;
+  return hits.filter((hit) => headingCursor(hit.evidence.text)(hit.start).includes(context));
 }
 
 function matchMetadata(rule: DomainRule, evidence: EvidenceObject): Hit[] {
@@ -253,21 +258,30 @@ function matchAuthority(rule: DomainRule, evidence: EvidenceObject): Hit[] {
   return hits;
 }
 
+/** Text as a rule compares it. `ignoreCase` compares upper case; a letter that would get longer ("\u00df") stays, so offsets stay valid. */
+function comparable(rule: DomainRule, text: string): string {
+  if (!rule.ignoreCase) return text;
+  const upper = text.toUpperCase();
+  if (upper.length === text.length) return upper;
+  return Array.from(text, (char) => (char.toUpperCase().length === char.length ? char.toUpperCase() : char)).join('');
+}
+
 function matchHeading(rule: DomainRule, evidence: EvidenceObject, cap: number, diagnostics: CegDiagnostic[]): Hit[] {
-  const pattern = rule.pattern ?? '';
+  const pattern = comparable(rule, rule.pattern ?? '');
   const hits: Hit[] = [];
   let offset = 0;
   const lines = evidence.text.split('\n');
   const headings = new Set<string>();
   for (const line of lines) {
-    const heading = headingText(line);
+    const title = headingText(line);
+    const heading = title === null ? null : comparable(rule, title);
     if (heading) headings.add(heading);
     if (heading === pattern) {
       hits.push(hitOf(rule, evidence, offset, offset + line.length, line.trim()));
     }
     offset += line.length + 1;
   }
-  if (rule.kind === 'section' && rule.targetPattern && !headings.has(rule.targetPattern)) return [];
+  if (rule.kind === 'section' && rule.targetPattern && !headings.has(comparable(rule, rule.targetPattern))) return [];
   if (hits.length > cap) {
     diagnostics.push(diagnostic('error', 'CEG_PRODUCER_RULE_LIMIT', `rules.${rule.id}`, `Rule "${rule.id}" exceeded the match budget.`));
     hits.length = cap;
@@ -277,8 +291,9 @@ function matchHeading(rule: DomainRule, evidence: EvidenceObject, cap: number, d
 
 function matchExact(rule: DomainRule, evidence: EvidenceObject, cap: number, limits: ProducerLimits, diagnostics: CegDiagnostic[]): Hit[] {
   const pattern = rule.pattern ?? '';
+  const exclude = comparable(rule, rule.excludePattern ?? '');
   // One past the cap, so an overflow is detected instead of silently truncated.
-  const spans = findExact(evidence.text, pattern, cap + 1, rule.excludePattern);
+  const spans = findExact(comparable(rule, evidence.text), comparable(rule, pattern), cap + 1, exclude);
   const hits: Hit[] = [];
   let missingDate = false;
   for (const span of spans) {
@@ -339,10 +354,18 @@ function matchRegex(rule: DomainRule, evidence: EvidenceObject, cap: number, lim
   return hits;
 }
 
-/** Extends a date cue to its first date, in or after the cue. False when there is none. */
+/**
+ * A stop before a word that starts with a capital or has no case. The stop in
+ * "Jan. 1", "Sec. 4", or "a.m. Eastern" does not end a sentence.
+ */
+const SENTENCE_END = /[。！？]|(?<![^\p{L}]\p{L})[.!?]["')\]”’]*\s+(?=[^\p{L}\d]{0,8}[\p{Lu}\p{Lo}])/u;
+
+/** Extends a date cue to the first date in or after it, in the same sentence. False when there is none. */
 function captureDate(hit: Hit, limits: ProducerLimits): boolean {
   if (hit.rule.kind !== 'date' && !hit.rule.dateField) return true;
-  const found = findDate(hit.evidence.text, hit.start, hit.end - hit.start + limits.maxSpanLength);
+  const rest = hit.evidence.text.slice(hit.end, hit.end + limits.maxSpanLength);
+  const stop = rest.search(SENTENCE_END);
+  const found = findDate(hit.evidence.text, hit.start, hit.end - hit.start + (stop < 0 ? rest.length : stop));
   if (!found) return false;
   hit.date = found.date;
   hit.end = Math.max(hit.end, found.end);
@@ -354,6 +377,38 @@ function missingDateCue(rule: DomainRule): CegDiagnostic {
   return diagnostic('warning', 'CEG_PRODUCER_INCOMPLETE_REFERENCE', `rules.${rule.id}`, `Rule "${rule.id}" found a date cue without an explicit date.`);
 }
 
+/** Text that ends in a negated clause, as before "effective" in "is not effective until 2026-03-01". */
+const NEGATED = /(?:\b(?:not|no|never|nor|neither|cannot)\b|n['’]t\b)[^.!?;,\n]{0,60}$/iu;
+
+/**
+ * A date right after a cue belongs to that cue. In "effective until 2026-12-31"
+ * it is the end, so "effective", which comes earlier, has no date of its own.
+ * "Not effective until 2026-03-01" states a start, so nothing is dropped there
+ * and the equal dates stay out as an impossible window.
+ */
+function dropBorrowedDates(hits: Hit[], diagnostics: CegDiagnostic[]): Hit[] {
+  const dateStart = (hit: Hit): number => hit.start + hit.excerpt.indexOf(hit.date ?? '');
+  const owners = new Map<number, Hit>();
+  for (const hit of hits) {
+    if (!hit.date || !hit.rule.dateField) continue;
+    const at = dateStart(hit);
+    if (!/^[\s:("']*$/.test(hit.evidence.text.slice(hit.cueEnd, at))) continue;
+    const owner = owners.get(at);
+    if (!owner || hit.start > owner.start) owners.set(at, hit);
+  }
+  const missing = new Set<DomainRule>();
+  const kept = hits.filter((hit) => {
+    if (!hit.date || !hit.rule.dateField) return true;
+    const owner = owners.get(dateStart(hit));
+    if (!owner || owner.rule.dateField === hit.rule.dateField || owner.start <= hit.start) return true;
+    if (owner.rule.dateField === 'validUntil' && NEGATED.test(hit.evidence.text.slice(Math.max(0, hit.start - 80), hit.start))) return true;
+    missing.add(hit.rule);
+    return false;
+  });
+  for (const rule of missing) diagnostics.push(missingDateCue(rule));
+  return kept;
+}
+
 const CLAUSE_MODAL_WORDS = new Set(['shall', 'must', 'will', 'may']);
 const CLAUSE_CUES = ['unless', 'notwithstanding', 'subject to', 'provided that', 'except as', 'except when'];
 
@@ -361,13 +416,15 @@ function matchClause(rule: DomainRule, evidence: EvidenceObject, cap: number, di
   const template = rule.pattern ?? '';
   const hits: Hit[] = [];
   const headingAt = rule.headingContext ? headingCursor(evidence.text) : null;
-  for (const sentence of boundedSentences(evidence.text)) {
+  for (const sentence of clauseSentences(evidence.text, rule.excludePattern)) {
+    // A line that matches on its own stays the match, also when its sentence goes on.
+    if ((hits[hits.length - 1]?.start ?? -1) >= sentence.start) continue;
     const parsed = parseClause(template, sentence.text);
     if (!parsed) continue;
     if (rule.modal && parsed.modal !== rule.modal) continue;
     if (rule.verb && parsed.verb !== rule.verb) continue;
     if (rule.excludePattern && sentence.text.includes(rule.excludePattern)) continue;
-    if (headingAt && headingAt(sentence.start) !== rule.headingContext) continue;
+    if (headingAt && rule.headingContext && !headingAt(sentence.start).includes(rule.headingContext)) continue;
     hits.push(hitOf(rule, evidence, sentence.start, sentence.end, sentence.text));
     if (hits.length > cap) break;
   }
@@ -378,12 +435,46 @@ function matchClause(rule: DomainRule, evidence: EvidenceObject, cap: number, di
   return hits;
 }
 
+/** The sentences of each line, and after them the sentence that they are a part of when it goes over a line break. */
+function clauseSentences(text: string, excludePattern?: string): Array<{ start: number; end: number; text: string }> {
+  const sentences = boundedSentences(text);
+  // Both readings stop at the same place, also when the sentence limit ends the first one.
+  const last = sentences[sentences.length - 1]?.end ?? 0;
+  for (const joined of boundedSentences(joinWrappedLines(text))) {
+    if (joined.start >= last) break;
+    const original = text.slice(joined.start, joined.end);
+    if (!original.includes('\n')) continue;
+    if (excludePattern && joined.text.replace(/\s+/g, ' ').includes(excludePattern)) continue;
+    sentences.push({ ...joined, text: original });
+  }
+  return sentences.sort((left, right) => left.end - right.end);
+}
+
+// Headings, table rows, quotes, code fences, and rules. A list item can go on in the next line.
+const BLOCK_LINE = /^\s*(?:#{1,6}\s|>|```|~~~|[-=*_]{3,}\s*$)|\|/;
+const LIST_ITEM = /^\s*(?:[-*+]|(?:\d{1,9}|[A-Za-z])[.)]|\([A-Za-z0-9]{1,4}\))\s/;
+
+/** Turns the line breaks inside a paragraph into spaces. The offsets stay the same. */
+function joinWrappedLines(text: string): string {
+  let fenced = false;
+  let paragraph = false;
+  const joined = text.split('\n').map((line) => {
+    const block = line.trim().length === 0 || BLOCK_LINE.test(line);
+    const gap = paragraph && !block && !LIST_ITEM.test(line) ? ' ' : '\n';
+    if (/^\s*(?:```|~~~)/.test(line)) fenced = !fenced;
+    paragraph = !fenced && !block;
+    return gap + line;
+  });
+  return joined.join('').slice(1);
+}
+
 function boundedSentences(text: string): Array<{ start: number; end: number; text: string }> {
   const sentences: Array<{ start: number; end: number; text: string }> = [];
   let start = 0;
   for (let index = 0; index <= text.length; index += 1) {
     const ch = index === text.length ? '\n' : text[index];
     if (ch !== '.' && ch !== '!' && ch !== '?' && ch !== '\n' && index !== text.length) continue;
+    if (ch !== '\n' && isInsideToken(text, index)) continue;
     const end = ch === '\n' || index === text.length ? index : index + 1;
     const raw = text.slice(start, end);
     const trimmed = raw.trim();
@@ -395,6 +486,12 @@ function boundedSentences(text: string): Array<{ start: number; end: number; tex
     if (sentences.length >= 200) break;
   }
   return sentences;
+}
+
+/** True for the dots in 2.5, .5, v1.2.3, and example.com, which do not end a sentence. */
+function isInsideToken(text: string, index: number): boolean {
+  const around = text.slice(Math.max(0, index - 1), index + 2);
+  return /^(?:[\s\d].\d|[A-Za-z\d].[a-z])$/.test(around);
 }
 
 function parseClause(template: string, sentence: string): { modal: string; verb: string } | null {
@@ -443,33 +540,27 @@ function isClauseVerb(token: string): boolean {
   return /^[A-Za-z][A-Za-z-]{2,24}$/.test(token) && token.toLowerCase() !== 'not';
 }
 
-// boundedSentences yields increasing starts. As in nearestHeading, only
-// lines starting strictly before the requested position contribute.
-function headingCursor(text: string): (index: number) => string | null {
+// The nearest heading line and the nearest Markdown heading before a position.
+// The first one can be a short list item, a table row, or a wrapped line, so on
+// its own it would hide the section that the position is in.
+// Only lines starting strictly before the position contribute, and the
+// positions of one cursor must not decrease.
+function headingCursor(text: string): (index: number) => string[] {
   let offset = 0;
-  let last: string | null = null;
+  let last = '';
+  let section = '';
   return (index) => {
     while (offset < index) {
       const newline = text.indexOf('\n', offset);
       const end = newline < 0 ? text.length : newline;
-      const heading = headingText(text.slice(offset, end));
+      const line = text.slice(offset, end);
+      const heading = headingText(line);
       if (heading) last = heading;
+      if (/^\s*#{1,6}\s/.test(line)) section = heading ?? '';
       offset = end + 1;
     }
-    return last;
+    return [last, section];
   };
-}
-
-function nearestHeading(text: string, index: number): string | null {
-  let offset = 0;
-  let last: string | null = null;
-  for (const line of text.split('\n')) {
-    if (offset >= index) break;
-    const heading = headingText(line);
-    if (heading) last = heading;
-    offset += line.length + 1;
-  }
-  return last;
 }
 
 function policyOf(rule: DomainRule): PolicyClass {
@@ -566,31 +657,42 @@ function makeProposal(hit: Hit, observation: string, fragment: CegSourceFragment
 }
 
 function hitOf(rule: DomainRule, evidence: EvidenceObject, start: number, end: number, excerpt: string): Hit {
-  return { rule, evidence, start, end, excerpt };
+  return { rule, evidence, start, end, cueEnd: end, excerpt };
 }
 
 function findExact(text: string, pattern: string, cap: number, excludePattern?: string): Array<{ start: number; end: number }> {
   const spans: Array<{ start: number; end: number }> = [];
   if (pattern.length === 0) return spans;
-  let from = 0;
-  while (spans.length < cap && from <= text.length) {
-    const start = text.indexOf(pattern, from);
-    if (start < 0) break;
-    const end = start + pattern.length;
-    if (isBoundary(text, start, end)) {
-      if (excludePattern && lineAt(text, start).text.includes(excludePattern)) {
+  const phrase = phraseExpression(pattern);
+  const exclude = excludePattern ? phraseExpression(excludePattern) : null;
+  let excluded = exclude?.exec(text) ?? null;
+  let match: RegExpExecArray | null;
+  while (spans.length < cap && (match = phrase.exec(text)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    phrase.lastIndex = start + 1;
+    if (!isBoundary(text, start, end)) continue;
+    if (exclude) {
+      if (lineAt(text, start, end).text.search(exclude) >= 0) {
         // Every remaining start on this line would be excluded too.
         const newline = text.indexOf('\n', start);
         if (newline < 0) break;
-        from = newline + 1;
+        phrase.lastIndex = newline + 1;
         continue;
       }
-      spans.push({ start, end });
+      // The excluded text can go over a line break as well: "must\nnot" is no "must".
+      while (excluded && excluded.index + excluded[0].length <= start) excluded = exclude.exec(text);
+      if (excluded && excluded.index < end) continue;
     }
-    from = start + 1;
-    if (from > text.length) break;
+    spans.push({ start, end });
   }
   return spans;
+}
+
+/** Each space between two words of the phrase also matches other blanks and one line break, so wrapped text reads like one line. */
+function phraseExpression(phrase: string): RegExp {
+  const literal = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(literal.replace(/(?<=\S) +(?=\S)/g, '(?:[^\\S\\n]+(?:\\n[^\\S\\n]*)?|\\n[^\\S\\n]*)'), 'g');
 }
 
 function findDate(text: string, from: number, maxSpan: number): { date: string; end: number } | null {
@@ -607,26 +709,36 @@ function parseAuthority(value: string | undefined): number | undefined {
   return parsed;
 }
 
+/** A line that ends in one of these stops is a sentence, not a heading. */
+const LINE_END_STOP = /[.!?。．！？｡।؟۔]$/;
+
 function headingText(line: string): string | null {
   const trimmed = line.trim();
   const markdown = /^#{1,6}\s+(.+)$/.exec(trimmed);
   const text = (markdown?.[1] ?? trimmed).trim();
   if (text.length === 0 || text.length > 80) return null;
-  if (markdown || (trimmed.length > 0 && trimmed === text && !/[.!?]$/.test(text))) return text;
+  if (markdown || (trimmed.length > 0 && trimmed === text && !LINE_END_STOP.test(text))) return text;
   return null;
 }
 
-function lineAt(text: string, index: number): { text: string } {
+function lineAt(text: string, index: number, until = index): { text: string } {
   const start = text.lastIndexOf('\n', index - 1) + 1;
-  const end = text.indexOf('\n', index);
+  const end = text.indexOf('\n', until);
   return { text: text.slice(start, end < 0 ? text.length : end) };
 }
 
 function isBoundary(text: string, start: number, end: number): boolean {
   const before = start === 0 ? '' : text[start - 1] ?? '';
   const after = end >= text.length ? '' : text[end] ?? '';
-  return !isWord(before) && !isWord(after);
+  return !isWord(before) && !isWord(after)
+    && !ACCENTED_PAIR.test(text.slice(Math.max(0, start - 1), start + 1))
+    && !ACCENTED_PAIR.test(text.slice(end - 1, end + 1));
 }
+
+// Two neighbors in one word: "aç" in "alteração", or a letter and its separate
+// accent. This covers only the Latin alphabet. In other scripts a phrase may
+// touch the next letters: 영수증 matches in 영수증이, 收据 in 保留收据.
+const ACCENTED_PAIR = /^(?:(?=\p{Script=Latin})[\p{Lu}\p{Ll}]|[\u0300-\u036f]){2}$/u;
 
 function isWord(char: string): boolean {
   return /[A-Za-z0-9]/.test(char);

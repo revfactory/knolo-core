@@ -21,6 +21,9 @@ identity provider.
 }
 ```
 
+A policy or a rule with any other field is invalid. A misspelled `principal` or
+`kind` would otherwise apply the rule to every principal or to every object.
+
 Rules are normalized and sorted before hashing. An empty rule list retains the
 original V5 `{ "default": "deny" }` policy-root form for compatibility.
 Otherwise the policy root is:
@@ -36,7 +39,8 @@ one committed by the image.
 ## Evaluation
 
 For each query hit, matching rules have the requested action and may constrain
-the principal and object kind. A matching deny overrides every matching allow;
+the principal and object kind. Rule kinds and object kinds compare without
+case, as the policy root does. A matching deny overrides every matching allow;
 an unmatched hit uses the policy default. Results report `allow`, `partial`, or
 `deny`, plus allowed and denied object IDs. Existing default-deny images remain
 readable and produce denied results unless a matching policy was committed.

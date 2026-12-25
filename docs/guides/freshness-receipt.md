@@ -11,6 +11,7 @@ It sits beside `knolo outdated`: `knolo outdated` checks pack-level registry ver
 
 - Markdown YAML frontmatter (`--- ... ---`)
 - Knolo citation headers (`source:`, `owner:`, `review_by:` before the first blank line)
+- The frontmatter of a file behind such a header, as in the first chunk that `knolo-box build` makes from the file
 - JSON claim objects, JSON arrays of claims, or `{ "owner": "...", "source": "...", "claims": [...] }`
 - V5 Knowledge Image object metadata (`chunk`, `source`, and `claims` objects)
 

@@ -1,7 +1,9 @@
+import type { ReceiptOptions } from '../receipt.js';
 import { digest } from '../experimental/kar/canonicalize.js';
 import { isKnowledgeImageV5, mountKnowledgeImageV5, type KnowledgeImageV5, type KnowledgeObjectV1 } from '../knowledge_image_v5.js';
-import { queryKnowledgeImageV5 } from '../knowledge_query_v5.js';
+import { queryKnowledgeImageV5, type KnowledgeQueryPlanV1 } from '../knowledge_query_v5.js';
 import { mountPackFromBuffer, type Pack } from '../pack.runtime.js';
+import { queryEmbeddingProblem, type ReplayOptions } from '../query.js';
 import { packDigest, queryWithReceipt, type QueryReceipt } from '../receipt.js';
 import { normalize } from '../tokenize.js';
 import { sha256Hex } from '../utils/sha256.js';
@@ -27,9 +29,13 @@ export type CortexRetrieverResult = {
 export type CortexRetrieval = {
   hits: RetrievedHit[];
   receipt: CortexQueryReceiptV1;
+  /** The query as it was asked, set together with `v4Receipt`. */
+  query?: string;
   normalizedQuery: string;
   /** Full V4 receipt behind `receipt.replayHash`. Verification reads it for older traces. */
   v4Receipt?: QueryReceipt;
+  /** Set after a semantic rerank: the round as core 6.2.7 and earlier ranked it, with its V4 receipt. */
+  earlier?: () => CortexRetrieval;
 };
 
 export type CortexMounted = {
@@ -59,6 +65,29 @@ export function normalizeCortexQuery(query: string): string {
   return normalize(query).replace(/\s+/gu, ' ').trim();
 }
 
+/** Punctuation written around a word in a question, not marks inside it such as `node.js`. */
+const LEADING_PUNCTUATION = /^[([{"'\u2018\u201c\u00bf\u00a1]+/u;
+const TRAILING_PUNCTUATION = /[)\]}"'\u2019\u201d?!.,;:\u2026\u3001\u3002\uff01\uff0c\uff1a\uff1b\uff1f]+$/u;
+
+/**
+ * The query a retrieval round runs and records. V5 EQL matches every
+ * whitespace-separated term as a literal substring, so "refund?" would find
+ * only text with that question mark. A V4 pack and a host retriever get the
+ * query unchanged.
+ */
+export function cortexRoundQuery(
+  mounted: CortexMounted,
+  query: string,
+  retriever: CortexRetriever | undefined,
+): string {
+  if (retriever || !mounted?.v5 || typeof query !== 'string') return query;
+  return query
+    .split(/\s+/u)
+    .map((term) => term.replace(LEADING_PUNCTUATION, '').replace(TRAILING_PUNCTUATION, ''))
+    .filter(Boolean)
+    .join(' ');
+}
+
 export function roundScore(score: number): number {
   if (!Number.isFinite(score)) return 0;
   if (Math.abs(score) >= 1e15) return score;
@@ -72,6 +101,7 @@ export async function retrieveHits(
   query: string,
   retriever: CortexRetriever | undefined,
   queryEmbedding?: Float32Array,
+  replay = false,
 ): Promise<CortexRetrieval> {
   if (!mounted || typeof mounted !== 'object' || Array.isArray(mounted)) {
     throw new CortexError('CORTEX_IMAGE_INVALID', 'Mounted image is invalid.', 'image');
@@ -102,9 +132,12 @@ export async function retrieveHits(
     throw new CortexError('CORTEX_POLICY_INVALID', 'Retrieval query is empty.', 'query');
   }
   if (retriever) return retrieveHost(mounted, maxCandidates, query, normalizedQuery, retriever);
-  if (mounted.v5) return retrieveV5(mounted.v5, maxCandidates, query, normalizedQuery);
+  if (mounted.v5) {
+    const allowPartialMatch = Object.prototype.hasOwnProperty.call(policy, 'allowPartialMatch') && policy.allowPartialMatch === true;
+    return retrieveV5(mounted.v5, maxCandidates, query, normalizedQuery, allowPartialMatch);
+  }
   if (!mounted.pack) throw new CortexError('CORTEX_IMAGE_INVALID', 'No pack is mounted.', 'image');
-  return retrieveV4(mounted.pack, policy, maxCandidates, query, normalizedQuery, queryEmbedding);
+  return retrieveV4(mounted.pack, policy, maxCandidates, query, normalizedQuery, queryEmbedding, replay);
 }
 
 function mountV4(bytes: Uint8Array): CortexMounted {
@@ -143,6 +176,7 @@ function retrieveV4(
   query: string,
   normalizedQuery: string,
   queryEmbedding?: Float32Array,
+  replay = false,
 ): CortexRetrieval {
   const rawAllowSemantic = Object.prototype.hasOwnProperty.call(policy, 'allowSemanticRerank')
     ? policy.allowSemanticRerank
@@ -154,6 +188,10 @@ function retrieveV4(
   if (allowSemanticRerank && queryEmbedding && !pack.semantic) {
     throw new CortexError('CORTEX_POLICY_INVALID', 'Semantic rerank needs vectors already stored on the pack.', 'queryEmbedding');
   }
+  if (allowSemanticRerank && queryEmbedding && pack.semantic && !replay) {
+    const problem = queryEmbeddingProblem(queryEmbedding, pack.semantic);
+    if (problem) throw new CortexError('CORTEX_POLICY_INVALID', `queryEmbedding ${problem}`, 'queryEmbedding');
+  }
   const semantic = allowSemanticRerank && queryEmbedding
     ? { enabled: true as const, force: true, queryEmbedding, topN: maxCandidates }
     : { enabled: false as const };
@@ -161,11 +199,13 @@ function retrieveV4(
     topK: maxCandidates,
     queryExpansion: { enabled: false },
     semantic,
-  });
+    __replay: replay,
+  } as ReplayOptions);
   const hits = result.hits.slice(0, maxCandidates).map((hit) => hitFromBlock(pack, hit.blockId, hit.score));
   const receiptHit = result.receipt;
   return {
     hits,
+    query,
     normalizedQuery,
     receipt: {
       kind: 'v4-receipt',
@@ -173,7 +213,39 @@ function retrieveV4(
       packDigest: receiptHit.packDigest,
       normalizedQuery,
     },
-    v4Receipt: receiptHit,
+    ...(result.hits.some((hit) => hit.evidence?.blendedScore !== undefined)
+      ? { earlier: () => retrieveV4WithRawTail(pack, maxCandidates, query, normalizedQuery, semantic) }
+      : { v4Receipt: receiptHit }),
+  };
+}
+
+/**
+ * Core 6.2.7 and earlier put hits that a semantic rerank did not look at
+ * before the reranked ones. Stored traces of such a round must still verify.
+ */
+function retrieveV4WithRawTail(
+  pack: Pack,
+  maxCandidates: number,
+  query: string,
+  normalizedQuery: string,
+  semantic: ReceiptOptions['semantic'],
+): CortexRetrieval {
+  const { hits, receipt } = queryWithReceipt(pack, query, {
+    topK: maxCandidates,
+    queryExpansion: { enabled: false },
+    semantic,
+    __rawTailScores: true,
+  } as ReceiptOptions);
+  return {
+    hits: hits.map((hit) => hitFromBlock(pack, hit.blockId, hit.score)),
+    normalizedQuery,
+    receipt: {
+      kind: 'v4-receipt',
+      replayHash: receipt.replayHash,
+      packDigest: receipt.packDigest,
+      normalizedQuery,
+    },
+    v4Receipt: receipt,
   };
 }
 
@@ -182,13 +254,18 @@ function retrieveV5(
   maxCandidates: number,
   query: string,
   normalizedQuery: string,
+  allowPartialMatch: boolean,
 ): { hits: RetrievedHit[]; receipt: CortexQueryReceiptV1; normalizedQuery: string } {
   const limit = Math.min(maxCandidates, 1000);
-  const result = queryKnowledgeImageV5(image, `FROM chunk SEARCH "${escapeEql(query)}" LIMIT ${limit}`);
+  let result = allowPartialMatch ? queryKnowledgeImageV5(image, topicWordPlan(query, limit)) : undefined;
+  if (!result || result.hits.length === 0) {
+    result = queryKnowledgeImageV5(image, `FROM chunk SEARCH "${escapeEql(query)}" LIMIT ${limit}`);
+  }
+  const count = result.hits.length;
   const hits = result.hits.map((hit, index) => {
     const object = image.objects.find((item) => item.id === hit.objectId);
     if (!object) throw new CortexError('CORTEX_EVIDENCE_UNBOUND', `V5 hit ${hit.objectId} is not in the image.`, hit.objectId);
-    return hitFromObject(object, result.hits.length - index);
+    return hitFromObject(object, count - index);
   });
   return {
     hits,
@@ -200,6 +277,44 @@ function retrieveV5(
       stateRoot: result.stateRoot,
       normalizedQuery,
     },
+  };
+}
+
+/** Words that phrase a question. They say nothing about its topic. */
+const QUESTION_WORDS = new Set(
+  (
+    'a about an and any are as at be by can could did do does for from had ' +
+    'has have how i if in into is it its me my not of on or our should so ' +
+    'than that the their them then there these they this those to was we ' +
+    'were what when where which who why will with would you your'
+  ).split(' '),
+);
+/** Each word is looked up in every chunk, so a long question or a foreign trace must not add more than this. */
+const MAX_TOPIC_WORDS = 64;
+/** Punctuation around a word, not marks inside it such as `node.js` or `c++`. */
+const WORD_START = /^[([{"'\u2018\u201c\u00bf\u00a1]+/u;
+const WORD_END = /[)\]}"'\u2019\u201d?!.,;:\u2026\u3001\u3002\uff01\uff0c\uff1a\uff1b\uff1f]+$/u;
+
+/** "How do refunds work?" looks for `refunds` and `work`. Chunks with more of the words come first. */
+function topicWordPlan(query: string, limit: number): KnowledgeQueryPlanV1 {
+  // A refined query and a round of a foreign trace can be longer than a question.
+  const words = truncateExcerpt(query, CORTEX_LIMITS.maxQuestionChars)
+    .toLowerCase()
+    .split(/\s+/u)
+    .map((word) => word.replace(WORD_START, '').replace(WORD_END, ''))
+    .filter((word) => word.length > 0);
+  const topic = words.filter((word) => !QUESTION_WORDS.has(word));
+  const terms = [...new Set(topic.length > 0 ? topic : words)]
+    .slice(0, MAX_TOPIC_WORDS)
+    .map((text) => ({ text, phrase: false }));
+  return {
+    version: 1,
+    source: 'knowledge-image-v5',
+    kind: 'chunk',
+    filters: [],
+    search: null,
+    limit,
+    textQuery: { mode: 'partial', terms, rank: 'relevance' },
   };
 }
 

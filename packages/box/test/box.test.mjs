@@ -37,6 +37,7 @@ https.get = rejectNetwork;
 
 const box = await import('../dist/index.js');
 const { main } = await import('../dist/cli.js');
+const { rejectUnknownConfigFields } = await import('../dist/config.js');
 const { KnoloOpenClawService, KnoloPluginError } = await import('@knolo/tools');
 const core = await import('@knolo/core');
 const cortex = await import('@knolo/core/cortex');
@@ -699,6 +700,64 @@ test('a private-key or token match writes no new image', async () => {
   }
 });
 
+test('a refused build names the files with a secret and not the secret', async () => {
+  const home = await tempHome();
+  try {
+    const notes = path.join(home, 'notes');
+    const topics = path.join(home, 'grok', 'memory-v2', 'topics');
+    await mkdir(notes, { recursive: true });
+    await mkdir(topics, { recursive: true });
+    await writeFile(path.join(notes, 'clean.md'), 'clean note\n');
+    await writeFile(
+      path.join(notes, 'setup.md'),
+      '# Setup\n\nInstall it.\n\n## Key\n\nexport API_KEY=abcd1234\n'
+    );
+    const config = {
+      output: path.join(home, 'out'),
+      grokHome: path.join(home, 'grok'),
+      agents: ['box'],
+      scopes: {
+        files: { roots: [notes] },
+        skills: { roots: [] },
+        memory: { roots: [path.join(home, 'grok', 'memory-v2')] },
+        transcripts: { roots: [] },
+      },
+    };
+    const refusal = async () => {
+      try {
+        await buildBox(config);
+      } catch (error) {
+        assert.equal(error.code, 'BOX_SECRET');
+        return error.message;
+      }
+      return assert.fail('The build must be refused.');
+    };
+    assert.equal(
+      await refusal(),
+      'Indexed content matched a publish secret check (env-secret). No new image was written. Found in "notes/setup.md" (lines 5-8).'
+    );
+
+    // A file name that is a token itself stays out of the message.
+    const token = `ghp_${'a'.repeat(20)}`;
+    await writeFile(path.join(notes, `${token}.md`), 'clean note\n');
+    const named = await refusal();
+    assert.match(named, /\(github-token, env-secret\)/);
+    assert.match(named, /a file name or date in files, "notes\/setup\.md"/);
+    assert.equal(named.includes(token), false);
+    await rm(path.join(notes, `${token}.md`));
+
+    // A long list is cut.
+    for (let i = 0; i < 6; i += 1) {
+      await writeFile(path.join(notes, `more${i}.md`), 'DB_PASSWORD=hunter2\n');
+    }
+    const many = await refusal();
+    assert.match(many, /"notes\/more4\.md" \(lines 1-2\) and 2 more\.$/);
+    assert.equal(many.includes('hunter2'), false);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('ordinary prose and safe assignments still build while metadata secrets are refused', async () => {
   const home = await tempHome();
   try {
@@ -733,6 +792,72 @@ test('ordinary prose and safe assignments still build while metadata secrets are
       () => buildBox(config, new Date('2026-11-05T00:00:00.000Z')),
       (error) => error instanceof BoxError && error.code === 'BOX_SECRET'
     );
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+function utf16(text, endian) {
+  const bytes = Buffer.from(`\uFEFF${text}`, 'utf16le');
+  return endian === 'be' ? bytes.swap16() : bytes;
+}
+
+test('UTF-16 files are indexed as text and reach the secret check', async () => {
+  const home = await tempHome();
+  try {
+    const notes = path.join(home, 'notes');
+    await mkdir(notes, { recursive: true });
+    const config = {
+      output: path.join(home, 'out'),
+      grokHome: path.join(home, 'grok'),
+      agents: ['box'],
+      scopes: {
+        files: { roots: [notes] },
+        skills: { roots: [] },
+        memory: { roots: [] },
+        transcripts: { roots: [] },
+      },
+    };
+    // Windows PowerShell 5.1 writes UTF-16LE with a BOM for `>` and Out-File.
+    await writeFile(path.join(notes, 'le.md'), utf16('LE_PHRASE caf\u00e9\n'));
+    await writeFile(
+      path.join(notes, 'be.md'),
+      utf16('BE_PHRASE caf\u00e9\n', 'be')
+    );
+    await writeFile(path.join(notes, 'plain.md'), 'UTF8_PHRASE caf\u00e9\n');
+    // Neither has a usable BOM, so the text cannot be read or checked.
+    await writeFile(
+      path.join(notes, 'no-bom.md'),
+      Buffer.from('NO_BOM_PHRASE\n', 'utf16le')
+    );
+    await writeFile(path.join(notes, 'binary.txt'), Buffer.from([1, 0, 2, 0]));
+
+    const pins = await buildBox(config, new Date('2026-11-04T00:00:00.000Z'));
+    const text = await indexedText(config.output);
+    for (const phrase of ['LE_PHRASE', 'BE_PHRASE', 'UTF8_PHRASE']) {
+      assert.equal(text.includes(`${phrase} caf\u00e9`), true, phrase);
+    }
+    assert.equal(text.includes('\0'), false);
+    assert.deepEqual(pins.skipped, [
+      { path: 'notes/binary.txt', reason: 'unreadable-text' },
+      { path: 'notes/no-bom.md', reason: 'unreadable-text' },
+    ]);
+
+    const imagePath = path.join(config.output, 'files.v5');
+    const before = await readFile(imagePath);
+    const secret = `ghp_${'a1B2c3D4e5'.repeat(4).slice(0, 36)}`;
+    for (const endian of ['le', 'be']) {
+      await writeFile(
+        path.join(notes, 'le.md'),
+        utf16(`token ${secret}\n`, endian)
+      );
+      await assert.rejects(
+        () => buildBox(config, new Date('2026-11-05T00:00:00.000Z')),
+        (error) => error instanceof BoxError && error.code === 'BOX_SECRET',
+        endian
+      );
+      assert.deepEqual(await readFile(imagePath), before);
+    }
   } finally {
     await rm(home, { recursive: true, force: true });
   }
@@ -838,6 +963,94 @@ test('a grokHome reached through a symlink labels sources like the real path', a
       grokHome: path.join(link, 'skills'),
     });
     assert.notEqual(wrongHome.sourceDigest, linked.sourceDigest);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('a scope root that links to a directory is indexed, not skipped as missing', async () => {
+  const home = await tempHome();
+  try {
+    const grok = path.join(home, 'grok');
+    const store = path.join(home, 'store');
+    await mkdir(path.join(store, 'skills', 'alpha'), { recursive: true });
+    await writeFile(
+      path.join(store, 'skills', 'alpha', 'SKILL.md'),
+      'LINKED_ROOT_SKILL_PHRASE\n'
+    );
+    await mkdir(path.join(store, 'sessions', 'demo'), { recursive: true });
+    await writeFile(
+      path.join(store, 'sessions', 'demo', 'summary.json'),
+      JSON.stringify({
+        session_summary: 'LINKED_ROOT_SESSION_PHRASE',
+        updated_at: '2026-11-04T00:00:00Z',
+      })
+    );
+    await mkdir(grok, { recursive: true });
+    // A Windows junction needs no symlink privilege.
+    const type = process.platform === 'win32' ? 'junction' : 'dir';
+    await symlink(path.join(store, 'skills'), path.join(grok, 'skills'), type);
+    await symlink(
+      path.join(store, 'sessions'),
+      path.join(grok, 'sessions'),
+      type
+    );
+    const config = {
+      output: path.join(home, 'out'),
+      grokHome: grok,
+      agents: ['box'],
+      scopes: {
+        files: { roots: [] },
+        skills: { roots: [path.join(grok, 'skills')] },
+        memory: { roots: [] },
+        transcripts: { roots: [path.join(grok, 'sessions')] },
+      },
+    };
+    const pins = await buildBox(config, new Date('2026-11-04T00:00:00.000Z'));
+    assert.deepEqual(pins.skipped, []);
+    assert.deepEqual(Object.keys(pins.scopes).sort(), [
+      'skills',
+      'transcripts',
+    ]);
+    const text = await indexedText(config.output);
+    assert.equal(text.includes('LINKED_ROOT_SKILL_PHRASE'), true);
+    assert.equal(text.includes('LINKED_ROOT_SESSION_PHRASE'), true);
+    const digest = await box.digestScopeSources({
+      scope: 'skills',
+      roots: config.scopes.skills.roots,
+      grokHome: grok,
+    });
+    assert.equal(digest.missingRoot, false);
+    assert.equal(digest.sourceDigest, pins.scopes.skills.sourceDigest);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('a scope root that links into a denied directory is not indexed', async () => {
+  const home = await tempHome();
+  try {
+    const grok = path.join(home, 'grok');
+    const denied = path.join(home, '.aws', 'notes');
+    await mkdir(denied, { recursive: true });
+    await writeFile(path.join(denied, 'a.md'), 'LINKED_ROOT_DENIED_PHRASE\n');
+    await mkdir(grok, { recursive: true });
+    const root = path.join(grok, 'docs');
+    const type = process.platform === 'win32' ? 'junction' : 'dir';
+    await symlink(denied, root, type);
+    const pins = await buildBox({
+      output: path.join(home, 'out'),
+      grokHome: grok,
+      agents: ['box'],
+      scopes: {
+        files: { roots: [root] },
+        skills: { roots: [] },
+        memory: { roots: [] },
+        transcripts: { roots: [] },
+      },
+    });
+    assert.deepEqual(pins.scopes, {});
+    assert.deepEqual(pins.skipped, [{ path: root, reason: 'missing-root' }]);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
@@ -1095,6 +1308,68 @@ test('strict verification survives a locale change but still detects source edit
   const [scope] = JSON.parse(changed.stdout).scopes;
   assert.equal(scope.pinMatches, true);
   assert.equal(scope.stale, true);
+});
+
+test('a misspelled config field is an error and does not index the default scopes', async (t) => {
+  const home = await tempHome();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const docs = path.join(home, 'docs');
+  const memory = path.join(home, 'memory-v2', 'topics');
+  const output = path.join(home, 'out');
+  const configPath = path.join(home, 'box.json');
+  await mkdir(docs);
+  await mkdir(memory, { recursive: true });
+  await writeFile(path.join(docs, 'guide.md'), 'Refunds take five days.\n');
+  await writeFile(path.join(memory, 'note.md'), 'A private note.\n');
+  const base = { grokHome: home, output };
+  const scopes = {
+    files: { roots: [docs] },
+    memory: { roots: [] },
+    transcripts: { roots: [] },
+  };
+  const build = async (config) => {
+    await writeFile(configPath, JSON.stringify(config));
+    return buildBox(await loadBoxConfig(configPath, {}, home));
+  };
+
+  for (const [config, message] of [
+    [
+      { ...base, scope: scopes },
+      /^Unknown field "scope" in Box config\. Known fields: output, grokHome, agents, agentId, sessionId, autoRebuild, scopes, note\.$/,
+    ],
+    [
+      { ...base, scopes, agent: ['mcp'] },
+      /Unknown field "agent" in Box config/,
+    ],
+    [
+      {
+        ...base,
+        scopes: { ...scopes, files: { roots: [docs], exclude: ['drafts'] } },
+      },
+      /^Unknown field "exclude" in scope "files"\. Known fields: roots\.$/,
+    ],
+  ]) {
+    await assert.rejects(build(config), { code: 'BOX_CONFIG', message });
+    await assert.rejects(access(output));
+    // A merge would keep the field, and write the default roots next to it.
+    const before = await readFile(configPath, 'utf8');
+    const merge = { configPath, roots: [home], home, env: {}, tolerant: true };
+    await assert.rejects(initBox({ ...merge, merge: true }), {
+      code: 'BOX_CONFIG',
+      message,
+    });
+    assert.equal(await readFile(configPath, 'utf8'), before);
+  }
+
+  // A comment is allowed, and so is a config that loadBoxConfig returned.
+  await writeFile(configPath, JSON.stringify({ ...base, scopes, note: 'x' }));
+  const loaded = await loadBoxConfig(configPath, {}, home);
+  await build(loaded);
+  assert.deepEqual(await loadBoxConfig(configPath, {}, home), loaded);
+  const pins = JSON.parse(
+    await readFile(path.join(output, 'pins.json'), 'utf8')
+  );
+  assert.deepEqual(Object.keys(pins.scopes), ['files']);
 });
 
 test('session and turn caps stay inside the exported limits', () => {
@@ -3519,4 +3794,30 @@ test('loadBoxConfig bounds size, enforces fatal UTF-8, rejects non-files/NULs, a
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test('config fields that cannot be read are a BOX_CONFIG error', () => {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  const unlistable = new Proxy(
+    {},
+    {
+      ownKeys() {
+        throw new TypeError('trap');
+      },
+    }
+  );
+  for (const unreadable of [proxy, unlistable]) {
+    for (const record of [
+      unreadable,
+      { scopes: unreadable },
+      { scopes: { files: unreadable } },
+    ]) {
+      assert.throws(() => rejectUnknownConfigFields(record), {
+        code: 'BOX_CONFIG',
+        message: 'Box config has a field that cannot be read.',
+      });
+    }
+  }
+  rejectUnknownConfigFields({ scopes: { files: { roots: [] } } });
 });

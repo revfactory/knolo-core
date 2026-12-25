@@ -18,6 +18,7 @@ import {
   type ToolCallV1,
   type ToolResultV1,
 } from './tools.js';
+import { callOnHost } from './utils/host_callback.js';
 
 const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype,
@@ -163,16 +164,16 @@ export async function executeKnowledgeAgentRunV1(
   if (!options || typeof options !== 'object' || Array.isArray(options))
     throw new Error('V5 agent execution requires an executeStep function.');
   const optRecord = options as unknown as Record<string, unknown>;
-  const executeStep = ownValue(optRecord, 'executeStep');
+  const executeStep = callOnHost(ownValue(optRecord, 'executeStep'), optRecord);
   if (typeof executeStep !== 'function')
     throw new Error('V5 agent execution requires an executeStep function.');
   const rawNow = ownValue(optRecord, 'now');
   if (rawNow !== undefined && typeof rawNow !== 'function')
     throw new Error('V5 agent execution clock must be a function.');
-  const rawExecuteTool = ownValue(optRecord, 'executeTool');
+  const rawExecuteTool = callOnHost(ownValue(optRecord, 'executeTool'), optRecord);
   if (rawExecuteTool !== undefined && typeof rawExecuteTool !== 'function')
     throw new Error('V5 agent execution executeTool must be a function.');
-  const rawPersist = ownValue(optRecord, 'persist');
+  const rawPersist = callOnHost(ownValue(optRecord, 'persist'), optRecord);
   if (rawPersist !== undefined && typeof rawPersist !== 'function')
     throw new Error('V5 agent execution persist must be a function.');
   const rawAgent = ownValue(optRecord, 'agent');
@@ -206,7 +207,11 @@ export async function executeKnowledgeAgentRunV1(
     maxSteps > 1000
   )
     throw new Error('V5 agent execution maxSteps must be between 1 and 1000.');
-  const now = (rawNow as (() => number) | undefined) ?? (() => Date.now());
+  // Another machine may have stamped the run a little ahead of this clock, and
+  // the system clock can step back during a step. Run events must not go back.
+  const now =
+    (rawNow as (() => number) | undefined) ??
+    (() => Math.max(Date.now(), run.updatedAt));
   const executeTool = rawExecuteTool as
     ((call: ToolCallV1) => ToolResultV1 | Promise<ToolResultV1>) | undefined;
   const persist = rawPersist as

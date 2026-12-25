@@ -17,11 +17,15 @@ FROM <kind|*>
 Joins compare scalar fields on the source object and the joined object, allow
 at most four clauses, and return stable joined object identities. `ORDER BY`
 supports one scalar field; missing values sort after present values and object
-identity is the ascending tie-break. The existing 1,000-result limit remains
-in force.
+identity is the ascending tie-break. Values of different types sort as integers,
+booleans, null, then text. The existing 1,000-result limit remains in force.
+
+`conformance/v5/query-joins-ordering-v1.fixture.json` lists the roots that every
+implementation must produce for an image with joins, mixed value types, and
+missing values.
 
 Legacy queries omit the new optional plan fields and retain their existing
 plan and result roots. Join results add ordered joined identities to the result
-root. Execution scans verified snapshots and builds no persistent index; query
-indexes, mutation, embedded expressions, and authority evaluation remain
-subsequent work.
+root. Execution scans verified snapshots and builds no persistent index. A
+caller can narrow the scan with the query index of KIP-0021. Mutation, embedded
+expressions, and authority evaluation remain subsequent work.

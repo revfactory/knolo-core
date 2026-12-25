@@ -2,7 +2,7 @@
 //! The world snapshot is the derivation input. This module does not search an image.
 //! A passing replay means the certificate matches the declared rules and changes.
 
-use crate::kar::json::{parse_json, Json};
+use crate::kar::json::{parse_json, utf16_cmp, Json};
 use crate::{digest_domain, encode_cbor, CborValue};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -263,8 +263,16 @@ fn label(world: &World, met: &std::collections::HashSet<String>) -> String {
     let oppose = world.rules.oppose.iter().any(|id| met.contains(id));
     let signed: std::collections::HashSet<&str> = world.declarations.iter().map(|item| item.id.as_str()).collect();
     let mut covered = std::collections::HashSet::new();
+    // An absence counts only when every rule for the obligation is signed.
+    let undeclared: std::collections::HashSet<&str> = world
+        .rules
+        .completeness
+        .iter()
+        .filter(|rule| !signed.contains(rule.id.as_str()))
+        .map(|rule| rule.obligation_id.as_str())
+        .collect();
     for rule in &world.rules.completeness {
-        if !met.contains(&rule.obligation_id) && signed.contains(rule.id.as_str()) {
+        if !met.contains(&rule.obligation_id) && !undeclared.contains(rule.obligation_id.as_str()) {
             covered.insert(rule.obligation_id.clone());
         }
     }
@@ -401,6 +409,23 @@ fn invariance_root(world: &World) -> String {
 }
 
 fn invariance_value(world: &World) -> CborValue {
+    // The order of these lists has no meaning, so invariance.ts sorts them before it hashes.
+    let mut declarations: Vec<&Declaration> = world.declarations.iter().collect();
+    declarations.sort_by(|left, right| {
+        utf16_cmp(&left.id, &right.id)
+            .then_with(|| utf16_cmp(&left.collection, &right.collection))
+            .then_with(|| left.signed.cmp(&right.signed))
+    });
+    let mut completeness: Vec<&CompletenessRule> = world.rules.completeness.iter().collect();
+    completeness.sort_by(|left, right| {
+        utf16_cmp(&left.id, &right.id)
+            .then_with(|| utf16_cmp(&left.collection, &right.collection))
+            .then_with(|| utf16_cmp(&left.obligation_id, &right.obligation_id))
+    });
+    let mut conflicts: Vec<&Conflict> = world.rules.conflicts.iter().collect();
+    conflicts.sort_by(|left, right| {
+        utf16_cmp(&left.left, &right.left).then_with(|| utf16_cmp(&left.right, &right.right))
+    });
     let mut obligations = world.obligations.clone();
     obligations.sort_by(|left, right| left.id.cmp(&right.id));
     CborValue::Map(vec![
@@ -433,8 +458,7 @@ fn invariance_value(world: &World) -> CborValue {
         (
             "completeness".into(),
             CborValue::Array(
-                world
-                    .declarations
+                declarations
                     .iter()
                     .map(|item| {
                         CborValue::Map(vec![
@@ -473,9 +497,7 @@ fn invariance_value(world: &World) -> CborValue {
                 (
                     "completeness".into(),
                     CborValue::Array(
-                        world
-                            .rules
-                            .completeness
+                        completeness
                             .iter()
                             .map(|rule| {
                                 CborValue::Map(vec![
@@ -490,9 +512,7 @@ fn invariance_value(world: &World) -> CborValue {
                 (
                     "conflicts".into(),
                     CborValue::Array(
-                        world
-                            .rules
-                            .conflicts
+                        conflicts
                             .iter()
                             .map(|pair| {
                                 CborValue::Map(vec![
@@ -504,15 +524,21 @@ fn invariance_value(world: &World) -> CborValue {
                     ),
                 ),
                 ("format".into(), CborValue::Text(world.rules.format.clone())),
-                ("oppose".into(), text_array(&world.rules.oppose)),
+                ("oppose".into(), sorted_text_array(&world.rules.oppose)),
                 ("proposition".into(), CborValue::Text(world.rules.proposition.clone())),
-                ("require".into(), text_array(&world.rules.require)),
-                ("support".into(), text_array(&world.rules.support)),
+                ("require".into(), sorted_text_array(&world.rules.require)),
+                ("support".into(), sorted_text_array(&world.rules.support)),
             ]),
         ),
         ("semanticRoot".into(), optional_text(&world.semantic_root)),
         ("stateRoot".into(), CborValue::Text(world.state_root.clone())),
     ])
+}
+
+fn sorted_text_array(values: &[String]) -> CborValue {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|left, right| utf16_cmp(left, right));
+    text_array(&sorted)
 }
 
 fn text_array(values: &[String]) -> CborValue {
@@ -882,6 +908,35 @@ mod tests {
         match value.get(key) {
             Some(Json::Array(items)) => items.iter().map(|item| item.as_str().unwrap().to_string()).collect(),
             _ => panic!("{key}"),
+        }
+    }
+
+    #[test]
+    fn absence_needs_every_completeness_rule_signed() {
+        let parsed = parse_json(include_str!("../../tests/fixtures/kite-v1/cases.json")).expect("fixtures");
+        let Some(Json::Array(cases)) = parsed.get("cases") else { panic!("cases") };
+        let case = cases
+            .iter()
+            .find(|case| case.get("id").and_then(Json::as_str) == Some("signed-absence"))
+            .expect("signed-absence");
+        let one_rule = crate::kar::json::stringify(case.get("world").unwrap());
+        let rule = r#"{"id":"register","collection":"approvals","obligationId":"approval"}"#;
+        let declaration = r#"{"id":"register","collection":"approvals","signed":true}"#;
+        let add_second = |world: &str, item: &str| {
+            let second = item.replace("register", "second-register").replace("approvals", "archive");
+            world.replacen(item, &format!("{item},{second}"), 1)
+        };
+        // The second collection could still hold the evidence, so the search stays open.
+        let one_signed = add_second(&one_rule, rule);
+        let both_signed = add_second(&one_signed, declaration);
+        for (world, base, verdict) in [
+            (&one_rule, "REFUTED", "REFUTED_IN_SCOPE"),
+            (&one_signed, "UNDERDETERMINED", "UNDERDETERMINED"),
+            (&both_signed, "REFUTED", "REFUTED_IN_SCOPE"),
+        ] {
+            let derived = derive_kite_world(world).expect("world");
+            assert_eq!(derived.base_world.as_deref(), Some(base), "{world}");
+            assert_eq!(derived.verdict, verdict, "{world}");
         }
     }
 }

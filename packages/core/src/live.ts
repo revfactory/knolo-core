@@ -1,5 +1,5 @@
 import {
-  buildPack,
+  rebuildPack,
   type BuildInputDoc,
   type BuildPackOptions,
 } from './builder.js';
@@ -62,6 +62,7 @@ export class LivePack {
     if (!isRecordObject(opts)) {
       throw new Error('LivePack options must be an object.');
     }
+    rejectSemanticOptions(ownField(opts, 'semantic'), 'LivePack', 'build');
     this.base = base;
     this.graph = normalizeLiveGraphOptions(base, opts);
     this.analyzer = extractBaseAnalyzer(base);
@@ -186,6 +187,48 @@ export class LivePack {
     });
   }
 
+  /**
+   * Inserts or replaces several docs, in order, and rebuilds the merged view
+   * once. If one doc is invalid, none is applied.
+   */
+  public async addDocuments(docs: readonly LiveDoc[]): Promise<this> {
+    const nextDocs = normalizeLiveDocuments(docs, 'LivePack.addDocuments(...)');
+    return this.enqueueMutation(async () => {
+      if (nextDocs.length === 0) return;
+      const nextOverlay = new Map(this.overlay);
+      const nextTombstones = new Set(this.tombstones);
+
+      for (const doc of nextDocs) {
+        nextOverlay.set(doc.id, doc);
+        nextTombstones.delete(doc.id);
+      }
+
+      const nextMerged = await buildMergedPack(
+        this.baseEntries,
+        nextOverlay,
+        nextTombstones,
+        this.graph,
+        this.base.meta.agents,
+        this.analyzer
+      );
+      const clock = this.patchClock;
+      const recorded = this.patchOps.length;
+      try {
+        for (const doc of nextDocs) {
+          this.recordPatch({ op: 'upsert', id: doc.id, doc });
+        }
+      } catch (error) {
+        // No later timestamp is left. Keep neither the docs nor their patches.
+        this.patchClock = clock;
+        this.patchOps.length = recorded;
+        throw error;
+      }
+      this.overlay = nextOverlay;
+      this.tombstones = nextTombstones;
+      this.merged = nextMerged;
+    });
+  }
+
   public query(q: string, opts: QueryOptions = {}): Hit[] {
     if (typeof q !== 'string') {
       throw new Error('LivePack.query(...): query must be a string.');
@@ -202,7 +245,7 @@ export class LivePack {
       this.base.meta.agents,
       this.analyzer
     );
-    return await buildPack(docs, buildOpts);
+    return await rebuildPack(docs, buildOpts);
   }
 
   /** Return the append-only mutation stream since this LivePack was created. */
@@ -285,29 +328,38 @@ export async function createLivePack(
   docs: LiveDoc[] = [],
   opts: LivePackOptions = {}
 ): Promise<LivePack> {
-  if (!Array.isArray(docs)) {
-    throw new Error('createLivePack(...): docs must be an array.');
-  }
-  const normalizedDocs: LiveDoc[] = [];
-  for (let i = 0; i < docs.length; i += 1) {
-    if (!own(docs, i)) {
-      throw new Error('createLivePack(...): docs array must not be sparse.');
-    }
-    normalizedDocs.push(normalizeLiveDocument(docs[i]));
-  }
-  const live = new LivePack(base, opts);
-  for (const doc of normalizedDocs) {
-    await live.addDocument(doc);
-  }
-  return live;
+  const normalizedDocs = normalizeLiveDocuments(docs, 'createLivePack(...)');
+  return new LivePack(base, opts).addDocuments(normalizedDocs);
 }
 
-type LiveDocumentPatch = {
+export type LiveDocumentPatch = {
   id: string;
   text?: string;
   heading?: string;
   namespace?: string;
 };
+
+function normalizeLiveDocuments(
+  docs: readonly LiveDoc[],
+  label: string
+): LiveDoc[] {
+  const items: LiveDoc[] = [];
+  let length = -1;
+  try {
+    if (Array.isArray(docs)) {
+      length = docs.length;
+      for (let i = 0; i < length && own(docs, i); i += 1) items.push(docs[i]);
+    }
+  } catch {
+    // A revoked Proxy or a throwing getter is not a list of docs.
+    length = -1;
+  }
+  if (length < 0) throw new Error(`${label}: docs must be an array.`);
+  if (items.length !== length) {
+    throw new Error(`${label}: docs array must not be sparse.`);
+  }
+  return items.map((doc) => normalizeLiveDocument(doc));
+}
 
 function own(value: object, key: string | number): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
@@ -531,6 +583,37 @@ function baseEntryToDoc(entry: BaseDocEntry): BuildInputDoc {
   };
 }
 
+/** Live packs are lexical/graph-only in v1: only a disabled `semantic` passes. */
+function rejectSemanticOptions(
+  semantic: unknown,
+  caller: string,
+  kind: 'build' | 'query'
+): void {
+  if (semantic === undefined) return;
+  if (!isRecordObject(semantic)) {
+    throw new Error(`${caller}: semantic ${kind} options must be an object.`);
+  }
+  const semanticRecord = semantic as Record<PropertyKey, unknown>;
+  let enabled: unknown = undefined;
+  let hasOtherSemanticOption = false;
+  for (const key of Reflect.ownKeys(semanticRecord)) {
+    const value = semanticRecord[key];
+    if (key === 'enabled') {
+      enabled = value;
+    } else if (value !== undefined) {
+      hasOtherSemanticOption = true;
+    }
+  }
+  if (enabled !== undefined && typeof enabled !== 'boolean') {
+    throw new Error(`${caller}: semantic.enabled must be a boolean.`);
+  }
+  if (enabled === true || hasOtherSemanticOption) {
+    throw new Error(
+      `${caller}: semantic ${kind} options are not supported in v1.`
+    );
+  }
+}
+
 function prepareLiveQueryOptions(opts: QueryOptions): QueryOptions {
   if (!isRecordObject(opts)) {
     throw new Error('LivePack.query(...): options must be an object.');
@@ -561,34 +644,7 @@ function prepareLiveQueryOptions(opts: QueryOptions): QueryOptions {
     semantic = (opts as Record<string, unknown>).semantic;
   }
 
-  if (hasOwnSemantic && semantic !== undefined) {
-    if (!isRecordObject(semantic)) {
-      throw new Error(
-        'LivePack.query(...): semantic query options must be an object.'
-      );
-    }
-    const semanticRecord = semantic as Record<PropertyKey, unknown>;
-    let enabled: unknown = undefined;
-    let hasOtherSemanticOption = false;
-    for (const key of Reflect.ownKeys(semanticRecord)) {
-      const value = semanticRecord[key];
-      if (key === 'enabled') {
-        enabled = value;
-      } else if (value !== undefined) {
-        hasOtherSemanticOption = true;
-      }
-    }
-    if (enabled !== undefined && typeof enabled !== 'boolean') {
-      throw new Error(
-        'LivePack.query(...): semantic.enabled must be a boolean.'
-      );
-    }
-    if (enabled === true || hasOtherSemanticOption) {
-      throw new Error(
-        'LivePack.query(...): semantic query options are not supported in v1.'
-      );
-    }
-  }
+  rejectSemanticOptions(semantic, 'LivePack.query(...)', 'query');
 
   sanitizedRecord.semantic = undefined;
   const sanitized = sanitizedRecord as QueryOptions;
@@ -605,7 +661,7 @@ async function buildMergedPack(
   analyzer?: BuildPackOptions['analyzer']
 ): Promise<Pack> {
   const docs = collectMergedDocsFromState(baseEntries, overlay, tombstones);
-  const bytes = await buildPack(
+  const bytes = await rebuildPack(
     docs,
     createBuildPackOptions(graph, agents, analyzer)
   );

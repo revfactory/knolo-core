@@ -10,6 +10,10 @@ import {
   type Digest,
 } from '../knowledge_image_v5.js';
 import {
+  ED25519_UNSUPPORTED,
+  isUnsupportedAlgorithm,
+} from '../utils/ed25519_support.js';
+import {
   ATTESTATION_DOMAIN,
   ATTESTATION_FORMAT,
   SIGNATURE_DOMAIN,
@@ -26,7 +30,11 @@ import {
   requireToken,
   rooted,
 } from './codec.js';
-import { CompositionError } from './errors.js';
+import {
+  CompositionError,
+  compositionFailure,
+  type CompositionFailure,
+} from './errors.js';
 import { assertCompositionRoot, type CompositionRecord } from './record.js';
 
 const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
@@ -185,7 +193,7 @@ export type AttestationVerification =
       signature: 'absent' | 'verified' | 'content-only';
       usage: 'not-applicable' | 'not-rerun' | 'rerun';
     }
-  | { ok: false; code: CompositionError['code']; path?: string };
+  | CompositionFailure;
 
 export type SignatureInput = {
   principal: string;
@@ -329,11 +337,11 @@ export async function verifyCompositionAttestation(
   try {
     const parsed = parseAttestation(attestation);
     if (attestationRootOf(parsed) !== parsed.attestationRoot) {
-      return {
-        ok: false,
-        code: 'ATTESTATION_MISMATCH',
-        path: 'attestationRoot',
-      };
+      throw new CompositionError(
+        'ATTESTATION_MISMATCH',
+        'attestationRoot does not match the body.',
+        'attestationRoot'
+      );
     }
     let signature: 'absent' | 'verified' | 'content-only' = 'absent';
     if (parsed.signature && options.checkSignature !== false) {
@@ -350,13 +358,7 @@ export async function verifyCompositionAttestation(
       usage,
     };
   } catch (error) {
-    if (error instanceof CompositionError)
-      return {
-        ok: false,
-        code: error.code,
-        ...(error.path ? { path: error.path } : {}),
-      };
-    return { ok: false, code: 'ATTESTATION_INVALID' };
+    return compositionFailure(error, 'ATTESTATION_INVALID');
   }
 }
 
@@ -597,13 +599,19 @@ async function verifyEd25519(
       false,
       ['verify']
     );
-    return subtle.verify(
+    return await subtle.verify(
       { name: 'Ed25519' },
       key,
       signature.slice().buffer as ArrayBuffer,
       message.slice().buffer as ArrayBuffer
     );
-  } catch {
+  } catch (error) {
+    if (isUnsupportedAlgorithm(error))
+      throw new CompositionError(
+        'ATTESTATION_INVALID',
+        `${ED25519_UNSUPPORTED} Pass verifySignature.`,
+        'signature'
+      );
     return false;
   }
 }

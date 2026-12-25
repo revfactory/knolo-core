@@ -70,6 +70,33 @@ test('research help states the evidence limit', () => {
   assert.match(packageHelp.stdout, /--graph/);
 });
 
+test('package creates the --out folder only when the pack is written', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'knolo-research-out-'));
+  try {
+    writeFileSync(path.join(dir, 'notes.md'), 'Valve inspection passed.\n');
+    const args = [
+      'research',
+      'package',
+      '--question',
+      'What did the inspection find?',
+      '--agent',
+      'reviewer',
+      '--out',
+      'dist/research.knolo',
+      '--source',
+    ];
+    const missing = run([...args, 'absent.md'], dir);
+    assert.equal(missing.status, 1);
+    assert.equal(existsSync(path.join(dir, 'dist')), false);
+    const packed = run([...args, 'notes.md'], dir);
+    assert.equal(packed.status, 0, packed.stderr || packed.stdout);
+    const verified = run(['research', 'verify', 'dist/research.knolo'], dir);
+    assert.equal(verified.status, 0, verified.stderr || verified.stdout);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('package is byte-identical, refuses overwrite, and the question is searchable', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'knolo-research-'));
   try {
@@ -137,6 +164,70 @@ test('package is byte-identical, refuses overwrite, and the question is searchab
     const hits = JSON.parse(query.stdout).hits;
     assert.ok(hits.length >= 1);
     assert.match(hits[0].snippet, /refunds/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a second agent can mount a pack with the policy in the guide', () => {
+  const guide = readFileSync(
+    new URL('../../../docs/guides/research-packs.md', import.meta.url),
+    'utf8'
+  );
+  const policy = guide.match(
+    /`research\.policy\.json`:\s+```json\r?\n([\s\S]*?)```/
+  );
+  assert.ok(policy, 'the guide shows no policy file');
+  const dir = mkdtempSync(path.join(tmpdir(), 'knolo-research-mount-'));
+  try {
+    writeFileSync(
+      path.join(dir, 'policy.md'),
+      'Annual enterprise refunds are available within 30 days.\n'
+    );
+    writeFileSync(path.join(dir, 'research.policy.json'), policy[1]);
+    const packed = run(
+      [
+        'research',
+        'package',
+        '--question',
+        'When are refunds available?',
+        '--agent',
+        'reviewer',
+        '--source',
+        'policy.md',
+        '--out',
+        'research.knolo',
+      ],
+      dir
+    );
+    assert.equal(packed.status, 0, packed.stderr || packed.stdout);
+    const digest = createHash('sha256')
+      .update(readFileSync(path.join(dir, 'research.knolo')))
+      .digest('hex');
+    const added = run(
+      [
+        'mount',
+        'add',
+        `sha256:${digest}`,
+        '--path',
+        'research.knolo',
+        '--policy',
+        'research.policy.json',
+        '--config',
+        'knolo-mcp.json',
+        '--audit-dir',
+        'audit',
+        '--id',
+        'research',
+        '--agent',
+        'reviewer',
+      ],
+      dir
+    );
+    // mount add needs a policy that matches the image and that lets one
+    // principal both query and read chunks, as knolo_search and knolo_get do.
+    assert.equal(added.status, 0, added.stderr || added.stdout);
+    assert.equal(JSON.parse(added.stdout).principal, 'research:reader');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

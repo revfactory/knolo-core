@@ -4,6 +4,9 @@ import {
   normalizeMemoryActor,
   normalizeMemoryInput,
   normalizeMemoryKind,
+  normalizeMemoryNamespace,
+  normalizeMemorySource,
+  normalizeMemoryText,
   normalizeMemoryTimestamp,
 } from './engram.js';
 import {
@@ -13,8 +16,9 @@ import {
   type MemoryLogV1,
   type MemoryOpV1,
 } from './log.js';
+import { hasBuiltInSlot } from '../utils/builtin_slots.js';
 import { validateMemoryLabels } from './label.js';
-import { PROMISE_THEN } from '../utils/promise_then.js';
+import { ERROR_STACK } from '../utils/error_stack.js';
 
 export type CortexV1 = {
   version: 1;
@@ -61,10 +65,6 @@ const NUMBER_VALUE_OF = Number.prototype.valueOf;
 const BOOLEAN_VALUE_OF = Boolean.prototype.valueOf;
 const BIGINT_VALUE_OF = BigInt.prototype.valueOf;
 const SYMBOL_VALUE_OF = Symbol.prototype.valueOf;
-const ERROR_STACK = Object.getOwnPropertyDescriptor(
-  Error.prototype,
-  'stack'
-)?.get;
 const WEAK_REF_DEREF =
   typeof WeakRef === 'function' ? WeakRef.prototype.deref : undefined;
 const FINALIZATION_REGISTRY_UNREGISTER =
@@ -75,7 +75,6 @@ const OBJECT_TO_STRING = Object.prototype.toString;
 const ERROR_IS_ERROR = (
   Error as unknown as { isError?: (value: unknown) => boolean }
 ).isError;
-const SENTINEL_TARGET = {};
 
 function hasIntrinsicSlot(
   fn: Function | undefined,
@@ -94,24 +93,8 @@ function hasIntrinsicSlot(
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (
-    ArrayBuffer.isView(value) ||
-    hasIntrinsicSlot(ARRAY_BUFFER_BYTE_LENGTH, value) ||
-    hasIntrinsicSlot(SHARED_ARRAY_BUFFER_BYTE_LENGTH, value) ||
-    hasIntrinsicSlot(DATE_VALUE_OF, value) ||
-    hasIntrinsicSlot(REGEXP_SOURCE, value) ||
-    hasIntrinsicSlot(MAP_SIZE, value) ||
-    hasIntrinsicSlot(SET_SIZE, value) ||
-    hasIntrinsicSlot(WEAK_MAP_HAS, value, {}) ||
-    hasIntrinsicSlot(WEAK_SET_HAS, value, {}) ||
-    hasIntrinsicSlot(STRING_VALUE_OF, value) ||
-    hasIntrinsicSlot(NUMBER_VALUE_OF, value) ||
-    hasIntrinsicSlot(BOOLEAN_VALUE_OF, value) ||
-    hasIntrinsicSlot(BIGINT_VALUE_OF, value) ||
-    hasIntrinsicSlot(SYMBOL_VALUE_OF, value) ||
-    hasIntrinsicSlot(PROMISE_THEN, value) ||
+    hasBuiltInSlot(value) ||
     hasIntrinsicSlot(ERROR_STACK, value) ||
-    hasIntrinsicSlot(WEAK_REF_DEREF, value) ||
-    hasIntrinsicSlot(FINALIZATION_REGISTRY_UNREGISTER, value, SENTINEL_TARGET) ||
     ERROR_IS_ERROR?.(value) === true ||
     hasOwn(value, Symbol.toStringTag)
   ) {
@@ -193,8 +176,9 @@ export function createCortex(opts: {
     throw new Error('Cortex options must be a plain object.');
   }
   const rawActor = ownField(opts, 'actor');
-  const rawNow = ownField(opts, 'now');
-  const rawLog = ownField(opts, 'log');
+  // A host passes what its store returned, and that is null on the first start.
+  const rawNow = ownField(opts, 'now') ?? undefined;
+  const rawLog = ownField(opts, 'log') ?? undefined;
   if (rawNow !== undefined && typeof rawNow !== 'function') {
     throw new Error('Cortex now option must be a function.');
   }
@@ -216,10 +200,15 @@ export function remember(
   input: MemoryInputV1
 ): CortexWriteResult<{ memory: MemoryEngramV1; op: MemoryOpV1 }> {
   const state = snapshotCortex(cortex);
-  const memory = normalizeMemoryInput(input, {
+  let memory = normalizeMemoryInput(input, {
     actor: state.actor,
     ts: state.now(),
   });
+  while (isIdTaken(state.log, memory)) {
+    const ts = memory.ts + 1;
+    if (ts === memory.ts) break;
+    memory = { ...memory, id: createMemoryId({ ...memory, ts }), ts };
+  }
   const op: MemoryOpV1 = {
     op: 'remember',
     ts: memory.ts,
@@ -227,6 +216,23 @@ export function remember(
     memory,
   };
   return applyWrite(state, op, { memory });
+}
+
+// A memory id covers only the kind, normalized text, time and actor, and a
+// replay keeps one memory per id. "Done" for two projects, or "C++" and "C#",
+// share an id when they are written in the same millisecond, so the later one
+// needs its own time. Labels and scores do not make a different memory.
+function isIdTaken(log: MemoryLogV1, memory: MemoryEngramV1): boolean {
+  return log.ops.some((op) => {
+    if (op.op !== 'remember' || op.memory.id !== memory.id) return false;
+    // A log from elsewhere can hold fields as they were typed ("Team.A").
+    const { text, namespace, source } = op.memory;
+    return (
+      normalizeMemoryText(text) !== memory.text ||
+      normalizeMemoryNamespace(namespace) !== memory.namespace ||
+      normalizeMemorySource(source) !== memory.source
+    );
+  });
 }
 
 export function forget(

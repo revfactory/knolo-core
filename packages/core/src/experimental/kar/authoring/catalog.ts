@@ -1,3 +1,4 @@
+import { hasBuiltInSlot } from '../../../utils/builtin_slots.js';
 import type { KnowledgeObjectV1 } from '../../../knowledge_image_v5.js';
 import {
   projectKnowledgeImage,
@@ -7,7 +8,6 @@ import {
 import { KarError } from '../types.js';
 import { diagnostic, type CegDiagnostic } from './diagnostics.js';
 import type { CegEvidenceSelector } from './model.js';
-import { PROMISE_THEN } from '../../../utils/promise_then.js';
 
 export type EvidenceObject = {
   id: string;
@@ -102,6 +102,7 @@ export function resolveEvidenceSelector(
   }
   const len = rawObjects.length;
   const matches: Array<{ id: string; text: string }> = [];
+  const differs = quickMismatch(selector);
   for (let i = 0; i < len; i += 1) {
     if (rawObjects.length !== len) {
       return {
@@ -137,7 +138,7 @@ export function resolveEvidenceSelector(
         ),
       };
     }
-    if (selectorMatches(selector, object)) {
+    if (!differs(object) && selectorMatches(selector, object)) {
       if (!isPlainRecord(object)) {
         return {
           ok: false,
@@ -192,160 +193,16 @@ export function resolveEvidenceSelector(
 
 const TO_STRING = Object.prototype.toString;
 const HAS_OWN = Object.prototype.hasOwnProperty;
-const DATE_VALUE_OF = Date.prototype.valueOf;
-const REGEXP_SOURCE = Object.getOwnPropertyDescriptor(
-  RegExp.prototype,
-  'source'
-)?.get;
-const MAP_SIZE = Object.getOwnPropertyDescriptor(Map.prototype, 'size')?.get;
-const SET_SIZE = Object.getOwnPropertyDescriptor(Set.prototype, 'size')?.get;
-const WEAK_MAP_HAS = WeakMap.prototype.has;
-const WEAK_SET_HAS = WeakSet.prototype.has;
-const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
-  ArrayBuffer.prototype,
-  'byteLength'
-)?.get;
-const SHARED_ARRAY_BUFFER_BYTE_LENGTH =
-  typeof SharedArrayBuffer === 'function'
-    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')
-        ?.get
-    : undefined;
-const BOOLEAN_VALUE_OF = Boolean.prototype.valueOf;
-const NUMBER_VALUE_OF = Number.prototype.valueOf;
-const STRING_VALUE_OF = String.prototype.valueOf;
-const SYMBOL_VALUE_OF = Symbol.prototype.valueOf;
-const BIGINT_VALUE_OF =
-  typeof BigInt === 'function' ? BigInt.prototype.valueOf : undefined;
-const WEAK_REF_DEREF =
-  typeof WeakRef === 'function' ? WeakRef.prototype.deref : undefined;
-const FINALIZATION_REGISTRY_UNREGISTER =
-  typeof FinalizationRegistry === 'function'
-    ? FinalizationRegistry.prototype.unregister
-    : undefined;
-const SENTINEL_TARGET = {};
 const ERROR_IS_ERROR = (Error as { isError?: (value: unknown) => boolean })
   .isError;
-const NOOP = () => {};
 
 function hasExoticBrand(value: object): boolean {
-  if (ArrayBuffer.isView(value)) return true;
+  if (hasBuiltInSlot(value)) return true;
   if (typeof ERROR_IS_ERROR === 'function') {
     try {
       if (ERROR_IS_ERROR(value)) return true;
     } catch {
       return true;
-    }
-  }
-  try {
-    DATE_VALUE_OF.call(value);
-    return true;
-  } catch {
-    // not a Date
-  }
-  if (REGEXP_SOURCE) {
-    try {
-      REGEXP_SOURCE.call(value);
-      return true;
-    } catch {
-      // not a RegExp
-    }
-  }
-  if (MAP_SIZE) {
-    try {
-      MAP_SIZE.call(value);
-      return true;
-    } catch {
-      // not a Map
-    }
-  }
-  if (SET_SIZE) {
-    try {
-      SET_SIZE.call(value);
-      return true;
-    } catch {
-      // not a Set
-    }
-  }
-  try {
-    WEAK_MAP_HAS.call(value as WeakMap<object, unknown>, value);
-    return true;
-  } catch {
-    // not a WeakMap
-  }
-  try {
-    WEAK_SET_HAS.call(value as WeakSet<object>, value);
-    return true;
-  } catch {
-    // not a WeakSet
-  }
-  try {
-    PROMISE_THEN.call(value, NOOP, NOOP);
-    return true;
-  } catch {
-    // not a Promise
-  }
-  if (ARRAY_BUFFER_BYTE_LENGTH) {
-    try {
-      ARRAY_BUFFER_BYTE_LENGTH.call(value);
-      return true;
-    } catch {
-      // not an ArrayBuffer
-    }
-  }
-  if (SHARED_ARRAY_BUFFER_BYTE_LENGTH) {
-    try {
-      SHARED_ARRAY_BUFFER_BYTE_LENGTH.call(value);
-      return true;
-    } catch {
-      // not a SharedArrayBuffer
-    }
-  }
-  try {
-    BOOLEAN_VALUE_OF.call(value);
-    return true;
-  } catch {
-    // not a boxed Boolean
-  }
-  try {
-    NUMBER_VALUE_OF.call(value);
-    return true;
-  } catch {
-    // not a boxed Number
-  }
-  try {
-    STRING_VALUE_OF.call(value);
-    return true;
-  } catch {
-    // not a boxed String
-  }
-  try {
-    SYMBOL_VALUE_OF.call(value);
-    return true;
-  } catch {
-    // not a boxed Symbol
-  }
-  if (BIGINT_VALUE_OF) {
-    try {
-      BIGINT_VALUE_OF.call(value);
-      return true;
-    } catch {
-      // not a boxed BigInt
-    }
-  }
-  if (WEAK_REF_DEREF) {
-    try {
-      WEAK_REF_DEREF.call(value);
-      return true;
-    } catch {
-      // not a WeakRef
-    }
-  }
-  if (FINALIZATION_REGISTRY_UNREGISTER) {
-    try {
-      FINALIZATION_REGISTRY_UNREGISTER.call(value, SENTINEL_TARGET);
-      return true;
-    } catch {
-      // not a FinalizationRegistry
     }
   }
   try {
@@ -379,6 +236,55 @@ const ALLOWED_SELECTOR_KEYS = new Set([
   'meta',
 ]);
 const SELECTOR_STRATEGIES = ['objectId', 'source', 'locator', 'meta'] as const;
+const QUICK_FIELDS = [
+  ['objectId', 'id'],
+  ['source', 'source'],
+  ['locator', 'locator'],
+] as const;
+
+/**
+ * Compares one string of the selector first. That is much cheaper than the
+ * plain-record checks in selectorMatches(), and nearly every object differs.
+ * It only says "differs" where selectorMatches() returns false.
+ */
+function quickMismatch(
+  selector: CegEvidenceSelector
+): (object: unknown) => boolean {
+  const wanted = quickValue(selector);
+  if (!wanted) return () => false;
+  const { field, metaKey, value } = wanted;
+  return (object) => {
+    try {
+      const record = object as Record<string, unknown>;
+      const actual =
+        metaKey === undefined
+          ? record[field]
+          : (record.meta as Record<string, unknown>)[metaKey];
+      return actual !== value;
+    } catch {
+      return false;
+    }
+  };
+}
+
+function quickValue(
+  selector: unknown
+): { field: string; metaKey?: string; value: string } | null {
+  if (!isPlainRecord(selector)) return null;
+  for (const [key, field] of QUICK_FIELDS) {
+    const value = Object.getOwnPropertyDescriptor(selector, key)?.value;
+    if (typeof value === 'string') return { field, value };
+  }
+  const meta = Object.getOwnPropertyDescriptor(selector, 'meta')?.value;
+  if (!isPlainRecord(meta)) return null;
+  const [key] = Object.keys(meta);
+  const value =
+    key && (Object.getOwnPropertyDescriptor(meta, key)?.value as unknown);
+  if (typeof value !== 'string') return null;
+  return key === 'kind'
+    ? { field: 'kind', value }
+    : { field: 'meta', metaKey: key, value };
+}
 
 function selectorMatches(
   selector: CegEvidenceSelector,
@@ -435,13 +341,22 @@ function selectorMatches(
   return true;
 }
 
+/** Selectors and rules compare metadata as text. CBOR integers decode as bigint. */
+function metadataText(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'bigint' || typeof value === 'boolean')
+    return String(value);
+  return undefined;
+}
+
 function toEvidenceObject(
   object: KnowledgeObjectV1,
   text: string
 ): EvidenceObject {
   const meta: Record<string, string> = {};
-  for (const [key, value] of Object.entries(object.meta)) {
-    if (typeof value === 'string') {
+  for (const [key, raw] of Object.entries(object.meta)) {
+    const value = metadataText(raw);
+    if (value !== undefined) {
       Object.defineProperty(meta, key, {
         value,
         enumerable: true,

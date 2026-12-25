@@ -7,10 +7,11 @@
 
 import { getTextDecoder } from './utils/utf8.js';
 import type { AgentRegistry } from './agent.js';
-import { validateAgentRegistry } from './agent.js';
+import { validateStoredAgentRegistry } from './agent.js';
 import type { ClaimGraph } from './graph/claim_graph.js';
 import { validateClaimGraph } from './graph/claim_graph.js';
 import { isPackV4, parsePackV4 } from './pack.v4.js';
+import { refusePendingPack } from './utils/pending_pack.js';
 
 export type MountOptions = { src: string | ArrayBufferLike | Uint8Array };
 
@@ -153,6 +154,7 @@ function assertAttachedArrayBuffer(buf: ArrayBuffer, message: string): void {
 }
 
 export function hasSemantic(pack: Pack): boolean {
+  refusePendingPack(pack);
   if (!pack || typeof pack !== 'object' || Array.isArray(pack)) return false;
   const sem = ownField(pack, 'semantic');
   if (!isPlainObject(sem)) return false;
@@ -250,6 +252,8 @@ export function mountPackFromBuffer(buf: ArrayBuffer): Pack {
     normalizedBuf = copy.buffer;
   }
   if (isPackV4(normalizedBuf)) return parsePackV4(normalizedBuf);
+  const otherBytes = describeOtherBytes(normalizedBuf);
+  if (otherBytes) throw new Error(`Invalid or truncated pack: ${otherBytes}`);
   if (normalizedBuf.byteLength < 16)
     throw new Error('Invalid or truncated pack: missing legacy header.');
   const dv = new DataView(normalizedBuf);
@@ -272,7 +276,7 @@ export function mountPackFromBuffer(buf: ArrayBuffer): Pack {
     );
   const metaAgents = ownField(meta, 'agents');
   if (metaAgents !== undefined) {
-    validateAgentRegistry(metaAgents);
+    validateStoredAgentRegistry(metaAgents);
   }
 
   const lexLen = readLength(dv, offset, normalizedBuf.byteLength, 'lexicon');
@@ -459,6 +463,22 @@ export function mountPackFromBuffer(buf: ArrayBuffer): Pack {
   };
 }
 
+/** Name bytes of another kind, which would otherwise look like a cut-off pack. */
+function describeOtherBytes(buf: ArrayBuffer): string | undefined {
+  const start = String.fromCharCode(
+    ...new Uint8Array(buf, 0, Math.min(buf.byteLength, 32))
+  );
+  if (start.startsWith('KNLOV5\0\0')) {
+    return 'this is a V5 Knowledge Image. Open it with mountKnowledgeImageV5().';
+  }
+  // A legacy pack starts with a length, which is over 150 MB if its bytes are text.
+  // The text can hold a secret, so the message does not repeat it.
+  if (/^[\t\n\r -~]+$/.test(start)) {
+    return 'this is a text file, such as an HTML or JSON error from a server or a Git LFS pointer.';
+  }
+  return undefined;
+}
+
 function readLength(
   dv: DataView,
   offset: number,
@@ -627,10 +647,8 @@ async function resolveToBuffer(src: MountOptions['src']): Promise<ArrayBuffer> {
     let res: Response;
     try {
       res = await fetch(src);
-    } catch {
-      throw new Error(
-        'mountPack({src: string}) expects a URL in React Native. For local files, load bytes in your app and pass Uint8Array/ArrayBuffer.'
-      );
+    } catch (error) {
+      throw fetchPackError(parsedUrl, error);
     }
     if (!res.ok) {
       throw new Error(`Failed to fetch pack: HTTP ${res.status}.`);
@@ -638,6 +656,25 @@ async function resolveToBuffer(src: MountOptions['src']): Promise<ArrayBuffer> {
     return await res.arrayBuffer();
   }
   return toArrayBuffer(src);
+}
+
+/** Say whether `fetch` could not reach the pack or was not given a URL. */
+function fetchPackError(url: URL | undefined, cause: unknown): Error {
+  // `C:\packs\a.knolo` parses as a URL with the scheme `c:`.
+  const isUrl = url
+    ? !/^[a-z]:$/i.test(url.protocol)
+    : typeof location === 'object' && location !== null; // Relative to a page.
+  const error = new Error(
+    isUrl
+      ? 'Failed to fetch pack: the request did not complete.'
+      : 'mountPack({ src }) takes a URL or bytes. To open a local file in Node.js, import mountPack from "@knolo/core/node". Elsewhere, read the file in your app and pass a Uint8Array or ArrayBuffer.'
+  );
+  Object.defineProperty(error, 'cause', {
+    configurable: true,
+    value: cause,
+    writable: true,
+  });
+  return error;
 }
 
 export function toArrayBuffer(src: ArrayBufferLike | Uint8Array): ArrayBuffer {

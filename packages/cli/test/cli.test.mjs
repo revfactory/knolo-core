@@ -9,12 +9,14 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { execSync, spawnSync } from 'node:child_process';
+import { execFile, execSync, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 
 const cliPath = path.resolve(process.cwd(), 'bin/knolo.mjs');
@@ -437,6 +439,25 @@ test('build produces default pack', () => {
   assert.ok(existsSync(path.join(cwd, 'dist/knowledge.knolo')));
 });
 
+test('the config example in the README is what knolo init writes', () => {
+  const readme = readFileSync(path.resolve('README.md'), 'utf8');
+  const example = readme.match(
+    /knolo\.config\.json Example\s+```json\r?\n([\s\S]*?)```/
+  );
+  assert.ok(example, 'the README has no config example');
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-readme-config-'));
+  runCli(['init'], cwd);
+  const configPath = path.join(cwd, 'knolo.config.json');
+  assert.deepEqual(
+    JSON.parse(example[1]),
+    JSON.parse(readFileSync(configPath, 'utf8'))
+  );
+
+  writeFileSync(configPath, example[1], 'utf8');
+  runCli(['build'], cwd);
+  assert.ok(existsSync(path.join(cwd, 'dist', 'knowledge.knolo')));
+});
+
 test('build skips empty source files instead of failing', () => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-build-empty-'));
   runCli(['init'], cwd);
@@ -456,6 +477,59 @@ test('build skips empty source files instead of failing', () => {
   );
 });
 
+test('builds decode source files by byte order mark and warn about other encodings', (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-encoding-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  runCli(['init'], cwd);
+  const note = path.join(cwd, 'docs', 'note.md');
+  const text = '# Warranty\n\nThe warranty covers 보증 for two years.\n';
+  const utf16le = Buffer.from(`\uFEFF${text}`, 'utf16le');
+  const builds = [
+    { args: ['build'], out: 'dist/knowledge.knolo' },
+    {
+      args: ['icp', 'build-pack', './docs', '--out', './dist/icp.knolo'],
+      out: 'dist/icp.knolo',
+    },
+  ];
+  const digest = (out) =>
+    createHash('sha256')
+      .update(readFileSync(path.join(cwd, out)))
+      .digest('hex');
+
+  for (const { args, out } of builds) {
+    writeFileSync(note, text, 'utf8');
+    runCli(args, cwd);
+    const expected = digest(out);
+    for (const bytes of [utf16le, Buffer.from(utf16le).swap16()]) {
+      writeFileSync(note, bytes);
+      runCli(args, cwd);
+      assert.equal(digest(out), expected);
+    }
+
+    // A UTF-8 mark was always part of the text. Existing digests depend on it.
+    writeFileSync(note, `\uFEFF${text}`, 'utf8');
+    runCli(args, cwd);
+    assert.notEqual(digest(out), expected);
+
+    // Other encodings still build, as before, and the warning names the file.
+    for (const [bytes, encoding] of [
+      [Buffer.from('caf\u00e9 warranty', 'latin1'), 'UTF-8'],
+      [utf16le.subarray(0, utf16le.length - 1), 'UTF-16LE'],
+    ]) {
+      writeFileSync(note, bytes);
+      const result = spawnSync(process.execPath, [cliPath, ...args], {
+        cwd,
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(
+        result.stderr.includes(`note.md is not valid ${encoding} text`),
+        result.stderr
+      );
+    }
+  }
+});
+
 test('build reports when every source file is empty', () => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-build-all-empty-'));
   runCli(['init'], cwd);
@@ -466,6 +540,37 @@ test('build reports when every source file is empty', () => {
     /every supported file is empty \(docs\/hello\.md\)/i
   );
   assert.equal(existsSync(path.join(cwd, 'dist/knowledge.knolo')), false);
+});
+
+test('builds leave out a Python virtual environment of any name', () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-build-venv-'));
+  runCli(['init'], cwd);
+  runCli(['add', 'repo', '.'], cwd);
+  for (const name of ['.venv', 'env311']) {
+    const packages = path.join(cwd, name, 'Lib/site-packages/numpy.dist-info');
+    mkdirSync(packages, { recursive: true });
+    writeFileSync(path.join(cwd, name, 'pyvenv.cfg'), 'version = 3.13.2\n');
+    writeFileSync(path.join(packages, 'LICENSE.txt'), 'License terms\n');
+  }
+  // A folder that only has the name of a virtual environment stays in.
+  mkdirSync(path.join(cwd, 'venv'));
+  writeFileSync(path.join(cwd, 'venv/terms.md'), '# License terms\n');
+
+  runCli(['build'], cwd);
+  const result = JSON.parse(runCli(['query', 'license terms', '--json'], cwd));
+  assert.deepEqual(
+    result.hits.map((hit) => hit.source),
+    ['venv/terms.md']
+  );
+
+  runCli(['icp', 'build-pack', '.', '--out', 'icp.knolo'], cwd);
+  const icp = JSON.parse(
+    runCli(['query', 'license terms', '--pack', 'icp.knolo', '--json'], cwd)
+  );
+  assert.deepEqual(
+    icp.hits.map((hit) => hit.source),
+    ['venv/terms.md']
+  );
 });
 
 test('both CLI builds order relative document IDs by UTF-8 bytes', async (t) => {
@@ -1020,6 +1125,13 @@ test('hub credentials are local, restrictive, and offline', async () => {
   );
 });
 
+async function smallPack(text) {
+  const core = await import(
+    pathToFileURL(path.resolve(process.cwd(), '../core/dist/index.js')).href
+  );
+  return Buffer.from(await core.buildPack([{ id: 'note.md', text }]));
+}
+
 test('hub publish uses Bearer auth for Hub calls and never sends the token to Blob', async () => {
   const { runHubLogin, runHubPublish } = await import(
     pathToFileURL(path.resolve(process.cwd(), 'bin/registry/commands.mjs')).href
@@ -1033,7 +1145,7 @@ test('hub publish uses Bearer auth for Hub calls and never sends the token to Bl
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PublishToken012345678901234567890';
-  const bytes = Buffer.from('tiny knolo artifact');
+  const bytes = await smallPack('tiny knolo artifact');
   const packPath = path.join(cwd, 'tiny.knolo');
   writeFileSync(packPath, bytes);
   const digest = createHash('sha256').update(bytes).digest('hex');
@@ -1163,7 +1275,7 @@ test('hub publish refuses private Blob upload URLs before sending bytes', async 
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PrivateToken012345678901234567890';
-  const bytes = Buffer.from('private blob must fail');
+  const bytes = await smallPack('private blob must fail');
   writeFileSync(path.join(cwd, 'private.knolo'), bytes);
   const digest = createHash('sha256').update(bytes).digest('hex');
   const pathname = `sha256/${digest}.knolo`;
@@ -1230,7 +1342,7 @@ test('hub publish --private uses a private Blob host and omits the stored URL', 
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PrivatePublishToken012345678901234';
-  const bytes = Buffer.from('private knolo artifact');
+  const bytes = await smallPack('private knolo artifact');
   writeFileSync(path.join(cwd, 'tiny.knolo'), bytes);
   const digest = createHash('sha256').update(bytes).digest('hex');
   const pathname = `sha256/${digest}.knolo`;
@@ -1345,7 +1457,7 @@ test('hub publish --private can complete a reused private artifact without a Blo
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PrivateReuseToken0123456789012345';
-  const bytes = Buffer.from('reused private artifact');
+  const bytes = await smallPack('reused private artifact');
   writeFileSync(path.join(cwd, 'tiny.knolo'), bytes);
   const digest = createHash('sha256').update(bytes).digest('hex');
   const pathname = `sha256/${digest}.knolo`;
@@ -1431,7 +1543,7 @@ test('hub publish --private prints the plan limit and writes nothing', async () 
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PlanLimitToken012345678901234567';
-  writeFileSync(path.join(cwd, 'tiny.knolo'), Buffer.from('plan limit'));
+  writeFileSync(path.join(cwd, 'tiny.knolo'), await smallPack('plan limit'));
   const before = readdirSync(cwd).sort();
   await runHubLogin(['--token', token], { env, homeDir, print: () => {} });
   await assert.rejects(
@@ -1490,7 +1602,7 @@ test('hub publish requires the public Blob pathname to match the artifact digest
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_PathnameToken01234567890123456789';
-  const bytes = Buffer.from('pathname must be checked');
+  const bytes = await smallPack('pathname must be checked');
   writeFileSync(path.join(cwd, 'pathname.knolo'), bytes);
   const digest = createHash('sha256').update(bytes).digest('hex');
   const calls = [];
@@ -1566,7 +1678,7 @@ test('hub publish rejects loopback, private, link-local, and local-only Blob hos
       XDG_CONFIG_HOME: path.join(homeDir, '.config'),
     };
     const token = 'kno_LocalHostToken0123456789012345678';
-    const bytes = Buffer.from(`local Blob host ${host}`);
+    const bytes = await smallPack(`local Blob host ${host}`);
     writeFileSync(path.join(cwd, 'local.knolo'), bytes);
     const digest = createHash('sha256').update(bytes).digest('hex');
     const pathname = `sha256/${digest}.knolo`;
@@ -1631,7 +1743,10 @@ test('hub write credentials cannot be sent to a different registry', async () =>
     XDG_CONFIG_HOME: path.join(homeDir, '.config'),
   };
   const token = 'kno_RegistryBindingToken01234567890123456';
-  writeFileSync(path.join(cwd, 'bound.knolo'), Buffer.from('registry binding'));
+  writeFileSync(
+    path.join(cwd, 'bound.knolo'),
+    await smallPack('registry binding')
+  );
   await runHubLogin(['--token', token], { env, homeDir, print: () => {} });
 
   const fetchImpl = async () => {
@@ -2722,6 +2837,20 @@ test('v5 compress rejects --index and points to --attach-index', async () => {
   assert.equal(indexed.image.segmentCount, plain.image.segmentCount + 1);
 });
 
+test('a JSON build creates the output folder', () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-json-out-'));
+  writeFileSync(
+    path.join(cwd, 'docs.json'),
+    JSON.stringify([{ id: 'hello', text: 'Hello from a JSON source.' }])
+  );
+  runCli(['docs.json', 'dist/new/docs.knolo'], cwd);
+  const output = runCli(
+    ['query', 'hello', '--pack', './dist/new/docs.knolo'],
+    cwd
+  );
+  assert.match(output, /Top 1 hit\(s\)/);
+});
+
 test('v5 query uses the verified EQL contract through both CLI entry points', async () => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-v5-query-'));
   const core = await import(
@@ -2779,6 +2908,21 @@ test('v5 query uses the verified EQL contract through both CLI entry points', as
   assert.equal(imageFlagCommand.resultRoot, topLevel.resultRoot);
 
   assert.ok(existsSync(receiptPath));
+  runCli(
+    [
+      'query',
+      expression,
+      '--pack',
+      './knowledge.knolo',
+      '--receipt',
+      './receipts/new/query-result.json',
+    ],
+    cwd
+  );
+  assert.equal(
+    readFileSync(path.join(cwd, 'receipts/new/query-result.json'), 'utf8'),
+    readFileSync(receiptPath, 'utf8')
+  );
   const explained = JSON.parse(
     runCli(
       ['explain', './query-result.json', '--pack', './knowledge.knolo'],
@@ -2908,6 +3052,73 @@ for (const version of ['v4', 'v5']) {
   });
 }
 
+test('query shows the passage that matches, not the start of the file', (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-passage-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  runCli(['init'], cwd);
+  const filler = 'This section has general notes about the shop.\n'.repeat(20);
+  const write = (name, answer, around = filler) =>
+    writeFileSync(
+      path.join(cwd, 'docs', name),
+      `# ${name}\n\n${around}\n${answer}\n\n${around}`,
+      'utf8'
+    );
+  write('returns.md', 'A refund takes 30 days after the café gets the parcel.');
+  write('warranty.md', 'The warranty covers two years. Keep the invoice.');
+  write(
+    'korean.md',
+    '환불 신청은 마이페이지에서 합니다. 환불은 30일 이내에 됩니다.'
+  );
+  write(
+    'thai.md',
+    'คืนเงิน ภายในเจ็ดวัน',
+    'วันนี้อากาศดีมาก เงียบมาก\n'.repeat(20)
+  );
+  runCli(['build'], cwd);
+
+  for (const [question, start] of [
+    ['how long does a refund take?', 'A refund takes 30 days after the café'],
+    ['CAFE parcel', 'A refund takes 30 days after the café'],
+    ['warranty years', 'The warranty covers two years.'],
+    ['invoice', 'Keep the invoice. This section'],
+    ['keep the invoice', 'Keep the invoice. This section'],
+    ['환불 신청은', '환불 신청은 마이페이지에서 합니다.'],
+    ['คืนเงิน', 'คืนเงิน ภายในเจ็ดวัน'],
+  ]) {
+    const args = ['query', question, '--k', '1'];
+    const { hits, contextPatch } = JSON.parse(runCli([...args, '--json'], cwd));
+    assert.equal(hits[0].snippet.slice(0, start.length), start, question);
+    assert.equal(hits[0].snippet.length, 200);
+    assert.ok(contextPatch.snippets[0].text.startsWith(start), question);
+    assert.ok(runCli(args, cwd).includes(`snippet: ${start}`), question);
+  }
+});
+
+test('V5 query shows the passage that SEARCH matches', async (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-passage-v5-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const core = await import(
+    pathToFileURL(path.resolve(process.cwd(), '../core/dist/index.js')).href
+  );
+  const filler = 'General notes about the shop. '.repeat(20);
+  const text = `${filler}Refunds take 30 days. ${filler}`;
+  const image = core.createKnowledgeImageV5({
+    objects: [
+      { kind: 'chunk', bytes: new TextEncoder().encode(text), meta: {} },
+    ],
+  });
+  writeFileSync(path.join(cwd, 'shop.v5'), image.bytes);
+  const snippetOf = (expression) =>
+    JSON.parse(runCli(['v5', 'query', 'shop.v5', expression, '--json'], cwd))
+      .hits[0].snippet;
+  // SEARCH also matches inside a word.
+  assert.match(
+    snippetOf('FROM chunk SEARCH "refund"'),
+    /^Refunds take 30 days\./
+  );
+  assert.equal(snippetOf('FROM chunk'), text.slice(0, 200));
+});
+
 test('query rejects missing flag values before using the default pack', (t) => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-query-flags-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -2945,11 +3156,53 @@ test('query receipts can be explained and verified', () => {
   runCli(['build'], cwd);
   runCli(['query', 'hello', '--receipt', './receipt.json', '--json'], cwd);
   assert.ok(existsSync(path.join(cwd, 'receipt.json')));
+  runCli(['query', 'hello', '--receipt', './receipts/new/receipt.json'], cwd);
+  assert.ok(existsSync(path.join(cwd, 'receipts/new/receipt.json')));
   const explained = runCli(
     ['explain', './receipt.json', '--pack', './dist/knowledge.knolo'],
     cwd
   );
   assert.match(explained, /"verified": true/);
+});
+
+test('diff names a V5 image instead of calling it a truncated pack', async (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-diff-v5-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const core = await import(
+    pathToFileURL(path.resolve(process.cwd(), '../core/dist/index.js')).href
+  );
+  for (const name of ['first', 'second']) {
+    const image = core.createKnowledgeImageV5({
+      objects: [
+        {
+          kind: 'chunk',
+          bytes: new TextEncoder().encode(`${name} text`),
+          meta: { source: `${name}.md` },
+        },
+      ],
+    });
+    writeFileSync(path.join(cwd, `${name}.v5`), image.bytes);
+  }
+  const pack = await core.buildPack([{ id: 'note', text: 'A V4 pack.' }]);
+  writeFileSync(path.join(cwd, 'pack.knolo'), pack);
+
+  for (const [before, after, named] of [
+    ['first.v5', 'second.v5', 'first.v5'],
+    ['pack.knolo', 'second.v5', 'second.v5'],
+  ]) {
+    const result = spawnSync(
+      process.execPath,
+      [cliPath, 'diff', before, after],
+      { cwd, encoding: 'utf8' }
+    );
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.ok(result.stderr.includes(`${named} is a V5 image`), result.stderr);
+    assert.match(result.stderr, /knolo v5 info/);
+  }
+
+  const same = JSON.parse(runCli(['diff', 'pack.knolo', 'pack.knolo'], cwd));
+  assert.equal(same.equal, true);
 });
 
 test('add updates existing source path', () => {
@@ -2964,6 +3217,36 @@ test('add updates existing source path', () => {
     readFileSync(path.join(cwd, 'knolo.config.json'), 'utf8')
   );
   assert.equal(config.sources[0].path, './knowledge-base');
+});
+
+test('add stores a relative source path with forward slashes', (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-add-portable-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  runCli(['init'], cwd);
+  mkdirSync(path.join(cwd, 'notes', 'guides'), { recursive: true });
+  const add = (sourcePath) => {
+    const result = spawnSync(
+      process.execPath,
+      [cliPath, 'add', 'docs', sourcePath],
+      { cwd, encoding: 'utf8' }
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(
+      readFileSync(path.join(cwd, 'knolo.config.json'), 'utf8')
+    ).sources[0].path;
+  };
+
+  // path.join types the separator of this system, as shell completion does.
+  assert.equal(add(path.join('notes', 'guides')), './notes/guides');
+  assert.equal(add(`.${path.sep}${path.join('notes', 'guides')}`), './notes/guides');
+  assert.equal(add('./notes/guides'), './notes/guides');
+  const absolute = path.join(cwd, 'notes', 'guides');
+  assert.equal(add(absolute), absolute);
+
+  if (process.platform !== 'win32') {
+    mkdirSync(path.join(cwd, 'notes\\guides'));
+    assert.equal(add('notes\\guides'), './notes\\guides');
+  }
 });
 
 test('icp init copies the bundled scaffold', () => {
@@ -3002,6 +3285,48 @@ test('icp build-pack produces a pack from a docs directory', () => {
 
   assert.match(output, /indexed 2 files/);
   assert.ok(existsSync(path.join(cwd, 'dist/knowledge.knolo')));
+});
+
+test('builds name the kinds of files that they leave out', (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-left-out-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  runCli(['init'], cwd);
+  mkdirSync(path.join(cwd, 'docs', 'api'));
+  const packArgs = ['icp', 'build-pack', './docs', '--out', './dist/icp.knolo'];
+  for (const args of [['build'], packArgs]) {
+    assert.doesNotMatch(runCli(args, cwd), /left out/);
+  }
+
+  for (const name of ['a.mdx', 'api/b.MDX', 'c.html', 'LICENSE', '.hidden']) {
+    writeFileSync(path.join(cwd, 'docs', name), 'refund', 'utf8');
+  }
+  for (const args of [['build'], packArgs]) {
+    const output = runCli(args, cwd);
+    assert.match(output, /4 left out: 2 \.mdx, 1 \.html, 1 without extension/);
+    assert.match(output, /indexed 1 files/);
+  }
+
+  rmSync(path.join(cwd, 'docs', 'hello.md'));
+  for (const args of [['build'], packArgs]) {
+    assert.throws(
+      () => runCli(args, cwd),
+      /No supported files found \(\.md, \.txt, \.json\)\. 4 left out: 2 \.mdx/
+    );
+  }
+});
+
+test('build counts symbolic links, which it does not follow', (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-left-out-link-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  runCli(['init'], cwd);
+  try {
+    symlinkSync('hello.md', path.join(cwd, 'docs', 'linked.md'));
+  } catch (error) {
+    if (error.code !== 'EPERM') throw error;
+    t.skip('this Windows account cannot create symbolic links');
+    return;
+  }
+  assert.match(runCli(['build'], cwd), /1 left out: 1 symbolic link/);
 });
 
 test('icp upload shells out through dfx with an argument file', { skip: dfxShimSkip }, () => {
@@ -3281,6 +3606,64 @@ test('semantic:validate succeeds for matching pack/model and fails on mismatch',
       ),
     /Semantic model mismatch/
   );
+});
+
+test('semantic:index waits for each Ollama request as long as --timeout-ms says', async () => {
+  // The command loads the built provider, which the test script does not build.
+  execSync('npm run build --prefix ../semantic-ollama', { stdio: 'pipe' });
+  const cwd = mkdtempSync(path.join(tmpdir(), 'knolo-cli-sem-timeout-'));
+  runCli(['init'], cwd);
+  runCli(['build'], cwd);
+  const server = createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => {
+      body += chunk;
+    });
+    request.on('end', () => {
+      const embeddings = JSON.parse(body).input.map(() => [1, 0, 0]);
+      setTimeout(() => {
+        response.setHeader('content-type', 'application/json');
+        response.end(JSON.stringify({ embeddings }));
+      }, 600);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const endpoint = `http://127.0.0.1:${server.address().port}`;
+  const index = (timeoutMs) =>
+    new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [
+          cliPath,
+          'semantic:index',
+          '--endpoint',
+          endpoint,
+          '--timeout-ms',
+          timeoutMs,
+        ],
+        { cwd },
+        (error, stdout, stderr) => resolve({ error, stdout, stderr })
+      );
+    });
+  try {
+    const short = await index('50');
+    assert.ok(short.error);
+    assert.match(short.stderr, /no complete answer within 50 ms/);
+    const long = await index('60000');
+    assert.equal(long.error, null, long.stderr);
+    assert.match(long.stdout, /wrote .*knowledge\.knolo\.semantic\.json/);
+    for (const value of ['0', '-5', '1.5', 'soon', '2147483648']) {
+      const invalid = await index(value);
+      assert.ok(invalid.error);
+      assert.match(
+        invalid.stderr,
+        /--timeout-ms must be a positive integer from 1 to 2147483647\./
+      );
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('semantic:inspect and semantic:validate show usage without --sidecar', () => {

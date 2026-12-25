@@ -1,4 +1,6 @@
+import { signatureError } from './utils/signature_error.js';
 import {
+  assertPolicyFields,
   canonicalCbor,
   digestBytes,
   digestDomain,
@@ -16,6 +18,7 @@ import {
 } from './utils/authority_problem.js';
 import type { KnowledgePolicyRuleV1, KnowledgePolicyV1 } from './knowledge_image_v5.js';
 import type { KnowledgeQueryResultV1 } from './knowledge_query_v5.js';
+import { callOnHost } from './utils/host_callback.js';
 
 const MAX_DELEGATION_DEPTH = 8;
 const SHA256_DIGEST_RE = /^sha256-[0-9a-f]{64}$/;
@@ -390,6 +393,7 @@ function snapshotPolicy(raw: unknown): KnowledgePolicyV1 {
   if (version !== 1 || (defaultEffect !== 'allow' && defaultEffect !== 'deny')) {
     throw new Error('Unsupported V5 policy.');
   }
+  assertPolicyFields(raw, 'policy');
   const rawRules = ownValue(raw, 'rules');
   if (rawRules === undefined) {
     return { version: 1, default: defaultEffect };
@@ -417,6 +421,7 @@ function snapshotPolicy(raw: unknown): KnowledgePolicyV1 {
     ) {
       throw new Error('Invalid V5 policy rule.');
     }
+    assertPolicyFields(rawRule, 'policy rule');
     if (principal !== undefined && (typeof principal !== 'string' || principal.length === 0)) {
       throw new Error('Invalid V5 policy principal.');
     }
@@ -541,8 +546,8 @@ function validateVerificationOptions(
     now: now as number,
     expectedKeyringRoot,
     maxDepth,
-    resolveKey: resolveKey as KnowledgeAuthorityVerificationOptionsV1['resolveKey'],
-    verifySignature: verifySignature as KnowledgeAuthorityAsyncVerificationOptionsV1['verifySignature'],
+    resolveKey: callOnHost(resolveKey, options) as KnowledgeAuthorityVerificationOptionsV1['resolveKey'],
+    verifySignature: callOnHost(verifySignature, options) as KnowledgeAuthorityAsyncVerificationOptionsV1['verifySignature'],
   };
 }
 
@@ -698,9 +703,10 @@ function verifyPrincipalSignature(
 ): void {
   const rawKey = options.resolveKey(principal, algorithm, keyId);
   const key = trySnapshotNonEmptyUint8Array(rawKey);
-  if (!key || options.verifySignature(algorithm, key, message.slice(), signature.slice()) !== true) {
-    throw new Error(`V5 authority signature verification failed for ${principal}.`);
-  }
+  const failed = `V5 authority signature verification failed for ${principal}.`;
+  if (!key) throw new Error(failed);
+  const verified: unknown = options.verifySignature(algorithm, key, message.slice(), signature.slice());
+  if (verified !== true) throw signatureError(failed, verified);
 }
 
 async function verifyPrincipalSignatureAsync(

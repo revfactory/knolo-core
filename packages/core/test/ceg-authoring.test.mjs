@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createKnowledgeImageV5 } from '../dist/index.js';
+import { buildClaimGraph, createKnowledgeImageV5 } from '../dist/index.js';
 import { digest } from '../dist/experimental/kar/canonicalize.js';
 import { createKarSession, evaluateKar } from '../dist/experimental/kar/index.js';
 import {
@@ -94,6 +94,44 @@ test('yaml and json compile to the same frozen sidecar', () => {
   });
   assert.equal(result.status, 'SATISFIED');
   assert.equal(result.certificate.evidenceIds.length, 1);
+});
+
+test('a YAML list may start at the indent of its key', () => {
+  const parsed = parseCegSource(yaml);
+  assert.equal(parsed.ok, true, JSON.stringify(parsed.diagnostics));
+  // The style that PyYAML, Go yaml and kubectl write.
+  const flush = `format: ceg-source-1
+concepts:
+  contract:
+    label: Enterprise contract
+  cancel:
+    label: Cancellation
+evidence:
+  clause:
+    source: contract.md
+    namespace: legal
+relations:
+- from: contract
+  type: prohibits
+  to: cancel
+bindings:
+- concept: cancel
+  evidence: clause
+  requirements:
+  - cancel-barred
+  authority: 80
+  validFrom: 2026-01-01
+requirements:
+- cancel-barred
+`;
+  const unindented = parseCegSource(flush);
+  assert.equal(unindented.ok, true, JSON.stringify(unindented.diagnostics));
+  assert.equal(JSON.stringify(unindented.source), JSON.stringify(parsed.source));
+
+  // A list after a finished value still has no key.
+  const stray = parseCegSource('format: ceg-source-1\n- cancel-barred\n');
+  assert.equal(stray.ok, false);
+  assert.equal(stray.diagnostics[0].code, 'CEG_PARSE');
 });
 
 test('builder call order does not change the compiled graph', () => {
@@ -251,6 +289,33 @@ test('claim graph import does not invent KAR relations', () => {
   assert.deepEqual(imported.source.relations, [{ from: 'contract', type: 'related', to: 'cancel' }]);
   assert.equal(imported.source.bindings.length, 0);
   assert.equal(JSON.stringify(imported.source).includes('prohibits'), false);
+});
+
+test('claim graph import compiles when documents repeat a claim', () => {
+  const documents = [
+    { text: 'Paris is a city. See the [Refund policy](https://example.com/refunds).', meta: { source: 'a.md' } },
+    { text: 'Read the [Refund policy](https://example.com/refunds) first.', meta: { source: 'b.md' } },
+    { text: 'Cairo is a city. Rome is a city.', meta: { source: 'c.md' } },
+  ];
+  const claim = buildClaimGraph(documents.map(({ text }) => ({ text })));
+  const idOf = (label) => claim.nodes.find((node) => node.label === label).id;
+  const link = { from: idOf('refund policy'), type: 'ref', to: idOf('https example com refunds') };
+  const city = idOf('a city');
+  // Two documents contain the link, so the claim graph has two edges for it.
+  assert.equal(claim.edges.filter((edge) => edge.from === link.from).length, 2);
+
+  const imported = importClaimGraph(claim, {
+    blockEvidence: { 0: { source: 'a.md' }, 1: { source: 'b.md' }, 2: { source: 'c.md' } },
+  });
+  assert.equal(imported.ok, true);
+  assert.deepEqual(imported.source.relations.filter((relation) => relation.from === link.from), [link]);
+  // Every document that states a claim still gives one binding for its concept.
+  assert.deepEqual(
+    imported.source.bindings.map((binding) => [binding.concept, binding.evidence]).sort(),
+    [[city, 'block-0'], [city, 'block-2'], [link.to, 'block-0'], [link.to, 'block-1']].sort(),
+  );
+  const compiled = compileCegSource({ source: imported.source, image: imageFrom(documents).bytes });
+  assert.equal(compiled.ok, true, JSON.stringify(compiled.diagnostics));
 });
 
 test('json import requires an explicit mapping', () => {

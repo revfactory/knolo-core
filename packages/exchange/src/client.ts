@@ -36,6 +36,7 @@ import {
 import { peerByName, type ExchangeConfig } from './config.js';
 import {
   httpsJson,
+  peerIdleTimeout,
   readLimitedBody,
   requestHostname,
   tlsServerName,
@@ -126,9 +127,10 @@ export async function publishExchangeOffer(
     if (posted.status !== 201) throw httpFailure(posted.status, posted.body);
     return { offerId: offer.offerId };
   }
+  // The server stores the offer once it accepts it. Writing the offer here too
+  // would leave a live signed offer behind when this command fails.
+  const endpoint = await localEndpoint(config.storePath);
   await writeBytesAtomic(blobPath(config.storePath, offer.sha256), imageBytes);
-  await writeBytesAtomic(offerPath(config.storePath, offer.offerId), wire);
-  const endpoint = await readEndpoint(config.storePath);
   const posted = await httpsJson(`${endpoint}/v1/offers`, {
     method: 'POST',
     body: wire,
@@ -152,6 +154,7 @@ export async function pullExchangeOffer(
     now: number;
     homeDir?: string;
     ttlMs?: number;
+    idleTimeoutMs?: number;
   }
 ): Promise<ExchangePullResult> {
   const identity = await loadExchangeIdentity(config);
@@ -161,8 +164,16 @@ export async function pullExchangeOffer(
   try {
     const fetched = await httpsJson(
       `${peerUrl}/v1/offers/${encodeURIComponent(input.offerId)}`,
-      { method: 'GET', caPath: config.tls.caPath }
+      {
+        method: 'GET',
+        caPath: config.tls.caPath,
+        idleTimeoutMs: input.idleTimeoutMs,
+      }
     );
+    // 410 means the offer expired. It can never be accepted again, so an
+    // interrupted download of it can never be resumed.
+    if (fetched.status === 410)
+      await rm(partialPath(homeDir, input.offerId), { force: true });
     if (fetched.status !== 200) throw httpFailure(fetched.status, fetched.body);
     const offer = decodeKnowledgeExchangeOfferV1(fetched.body);
     if (offer.offerId !== input.offerId)
@@ -182,11 +193,20 @@ export async function pullExchangeOffer(
       offer,
       peerUrl,
       input.now,
-      input.ttlMs ?? 300_000
+      input.ttlMs ?? 300_000,
+      input.idleTimeoutMs
     );
     const cached = await readMatchingCache(homeDir, offer);
     const imageBytes =
-      cached ?? (await downloadBlob(config, peerUrl, offer, decision, homeDir));
+      cached ??
+      (await downloadBlob(
+        config,
+        peerUrl,
+        offer,
+        decision,
+        homeDir,
+        input.idleTimeoutMs
+      ));
     const image = await acceptKnowledgeExchangeTransferWithEd25519(
       offer,
       imageBytes,
@@ -330,7 +350,8 @@ async function acceptDecision(
   offer: KnowledgeExchangeOfferV1,
   peerUrl: string,
   now: number,
-  ttlMs: number
+  ttlMs: number,
+  idleTimeoutMs: number | undefined
 ): Promise<Uint8Array> {
   const decision = await signKnowledgeExchangeDecisionWithEd25519(
     createKnowledgeExchangeDecisionV1({
@@ -356,6 +377,7 @@ async function acceptDecision(
       body: wire,
       headers: { 'content-type': 'application/cbor' },
       caPath: config.tls.caPath,
+      idleTimeoutMs,
     }
   );
   if (posted.status !== 200) throw httpFailure(posted.status, posted.body);
@@ -367,7 +389,8 @@ async function downloadBlob(
   peerUrl: string,
   offer: KnowledgeExchangeOfferV1,
   decision: Uint8Array,
-  homeDir: string
+  homeDir: string,
+  idleTimeoutMs: number | undefined
 ): Promise<Uint8Array> {
   if (offer.sizeBytes > config.policy.receive.maxBytes)
     throw new Error('V5 exchange policy denied.');
@@ -408,6 +431,7 @@ async function downloadBlob(
         port: target.port,
         path: target.pathname,
         method: 'GET',
+        timeout: peerIdleTimeout(idleTimeoutMs),
         headers: {
           'knolo-decision': Buffer.from(decision).toString('base64url'),
           ...(existing > 0 ? { range: `bytes=${existing}-` } : {}),
@@ -460,6 +484,11 @@ async function downloadBlob(
     req.on('error', () => {
       if (limited) return;
       fail(new Error('V5 exchange transfer interrupted.'));
+    });
+    // The partial stays, so the next pull resumes where this peer stopped.
+    req.on('timeout', () => {
+      fail(new Error('V5 exchange transfer interrupted.'));
+      req.destroy();
     });
     req.end();
   });
@@ -522,6 +551,17 @@ async function readMatchingCache(
     return bytes;
   }
   return undefined;
+}
+
+async function localEndpoint(store: string): Promise<string> {
+  try {
+    return await readEndpoint(store);
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+    throw new Error(
+      'V5 exchange server is not running for this store. Start knolo exchange serve first.'
+    );
+  }
 }
 
 const OFFER_INDEX_LOCK_WAIT_MS = 10_000;

@@ -1,3 +1,4 @@
+import { storeFileError } from './store_file.node.js';
 import {
   closeSync,
   constants as fsConstants,
@@ -5,12 +6,11 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
 import { types } from 'node:util';
-import { writeFileDurablySync } from './durable_write.node.js';
+import { removeFileSync, writeFileDurablySync } from './durable_write.node.js';
 import {
   applyKnowledgeKeyRotationV5,
   applyKnowledgeKeyRotationV5Async,
@@ -23,6 +23,7 @@ import {
   type KnowledgeKeyRotationVerificationOptionsV1,
   type KnowledgeKeyRotationAsyncVerificationOptionsV1,
 } from './knowledge_key_rotation_v5.js';
+import { bindFilePath } from './store_path.node.js';
 
 export class DurableAuthorityKeyringStoreV5 {
   private readonly lockPath: string;
@@ -40,6 +41,7 @@ export class DurableAuthorityKeyringStoreV5 {
     initial?: KnowledgeAuthorityKeyringV1
   ): DurableAuthorityKeyringStoreV5 {
     validateStoreFilePath(filePath, 'V5 authority keyring');
+    filePath = bindFilePath(filePath);
     const lockPath = `${filePath}.lock`;
     mkdirSync(dirname(filePath), { recursive: true });
     acquireLock(lockPath, filePath, 'V5 authority keyring');
@@ -53,7 +55,7 @@ export class DurableAuthorityKeyringStoreV5 {
         initial === undefined
       ) {
         releaseLockQuietly(lockPath);
-        throw error;
+        throw storeFileError(error, 'V5 authority keyring', filePath);
       }
       try {
         const verified = snapshotVerifiedKeyring(initial);
@@ -113,7 +115,7 @@ export class DurableAuthorityKeyringStoreV5 {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    rmSync(this.lockPath, { force: true });
+    removeFileSync(this.lockPath);
   }
 
   private persist(keyring: KnowledgeAuthorityKeyringV1 = this.current): void {
@@ -159,7 +161,9 @@ function acquireLock(lockPath: string, filePath: string, label: string): void {
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(`${label} is already locked: ${filePath}.`);
+      throw new Error(
+        `${label} is already locked: ${filePath}. The lock file ${lockPath} names the process that opened the store. Delete it only if that process ended without closing the store.`
+      );
     }
     if (created) releaseLockQuietly(lockPath);
     throw error;
@@ -168,7 +172,7 @@ function acquireLock(lockPath: string, filePath: string, label: string): void {
 
 function releaseLockQuietly(lockPath: string): void {
   try {
-    rmSync(lockPath, { force: true });
+    removeFileSync(lockPath);
   } catch {
     // Preserve the original failure.
   }

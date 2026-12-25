@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   createKnowledgeImageV5,
+  createKnowledgeQueryIndexV5,
   parseKnowledgeQueryV5,
   queryKnowledgeImageV5,
   verifyKnowledgeQueryResultV5,
@@ -82,6 +83,74 @@ test('V5 query verification treats undefined optional hit fields as omitted', ()
   assert.doesNotThrow(() =>
     verifyKnowledgeQueryResultV5(image, withUndefinedOptional)
   );
+});
+
+test('V5 query plans treat undefined optional fields as omitted', () => {
+  const image = createKnowledgeImageV5({
+    objects: ['refund policy', 'refund form', 'shipping'].map((text) => ({
+      kind: 'chunk',
+      bytes: new TextEncoder().encode(text),
+      meta: { topic: text.split(' ')[0], text },
+    })),
+  });
+  const index = createKnowledgeQueryIndexV5(image);
+  const base = parseKnowledgeQueryV5('FROM chunk LIMIT 2');
+  const optional = {
+    orderBy: { field: 'meta.text', direction: 'desc' },
+    joins: [
+      { kind: 'chunk', leftField: 'meta.topic', rightField: 'meta.topic' },
+    ],
+    textQuery: {
+      mode: 'any',
+      rank: 'relevance',
+      terms: [{ text: 'refund', phrase: false }],
+    },
+  };
+  const unset = { orderBy: undefined, joins: undefined, textQuery: undefined };
+  const plans = [{}, optional].concat(
+    Object.entries(optional).map(([field, value]) => ({ [field]: value }))
+  );
+  for (const fields of plans) {
+    const expected = queryKnowledgeImageV5(image, { ...base, ...fields });
+    const plan = { ...base, ...unset, ...fields };
+    const result = queryKnowledgeImageV5(image, plan);
+    // deepEqual is strict, so the echoed plan has no undefined field either.
+    assert.deepEqual(result, expected);
+    assert.deepEqual(queryKnowledgeImageV5(image, plan, index), expected);
+    assert.deepEqual(JSON.parse(JSON.stringify(result)), expected);
+    verifyKnowledgeQueryResultV5(image, result);
+    verifyKnowledgeQueryResultV5(image, { ...expected, plan });
+  }
+
+  // An undefined field does not turn another kind of object into a plan.
+  class Plan {}
+  for (const target of [new Map(), new Error('x'), new Plan(), () => {}]) {
+    const plan = Object.assign(target, base, unset);
+    assert.throws(
+      () => queryKnowledgeImageV5(image, plan),
+      /Unsupported V5 CBOR value/
+    );
+  }
+  // Nor does one whose prototype was replaced.
+  for (const builtIn of [
+    () => new Map(),
+    () => new Error('x'),
+    () => Promise.resolve(),
+    () => new WeakRef({}),
+    () => new FinalizationRegistry(() => {}),
+  ]) {
+    for (const prototype of [null, Object.prototype]) {
+      const plan = Object.assign(builtIn(), base, unset);
+      Object.setPrototypeOf(plan, prototype);
+      for (const given of [undefined, index])
+        assert.throws(() => queryKnowledgeImageV5(image, plan, given));
+    }
+  }
+  const { proxy, revoke } = Proxy.revocable({ ...base }, {});
+  revoke();
+  assert.throws(() => queryKnowledgeImageV5(image, proxy), {
+    message: 'Malformed V5 query plan.',
+  });
 });
 
 test('V5 query verification rejects an extra hit field', () => {
@@ -171,6 +240,29 @@ test('an executable plan object is validated before it runs', () => {
   assert.equal(queryKnowledgeImageV5(image, base).hits.length, 1);
 });
 
+test('a plan object searches mixed-case text and line breaks like the parser', () => {
+  const image = createKnowledgeImageV5({
+    objects: ['Refund Policy: 30 days', 'Shipping Policy: 3 days'].map(
+      (text) => ({
+        kind: 'chunk',
+        bytes: new TextEncoder().encode(text),
+        meta: {},
+      })
+    ),
+  });
+  const plan = parseKnowledgeQueryV5('FROM chunk SEARCH "Refund Policy"');
+  const { hits } = queryKnowledgeImageV5(image, plan);
+  assert.equal(hits.length, 1);
+  for (const search of ['Refund Policy', 'refund\r\npolicy', ' refund\tpolicy ']) {
+    const result = queryKnowledgeImageV5(image, { ...plan, search });
+    assert.deepEqual(result.hits, hits, JSON.stringify(search));
+    assert.equal(result.plan.search, search);
+    verifyKnowledgeQueryResultV5(image, result);
+  }
+  for (const search of ['\t', '\r\n'])
+    assert.equal(queryKnowledgeImageV5(image, { ...plan, search }).hits.length, 0);
+});
+
 test('V5 EQL remounts mutable KnowledgeImage inputs before querying', () => {
   const image = createKnowledgeImageV5({
     objects: [
@@ -219,6 +311,112 @@ test('V5 EQL rejects unsupported or unbounded expressions', () => {
   assert.throws(
     () => parseKnowledgeQueryV5('FROM chunk JOIN metadata ON bytes = meta.key'),
     /unsupported.*join field/i
+  );
+});
+
+test('V5 query results keep their plan when the caller reuses the plan object', () => {
+  const image = createKnowledgeImageV5({
+    objects: ['refund policy', 'shipping policy'].map((text, page) => ({
+      kind: 'chunk',
+      bytes: new TextEncoder().encode(text),
+      meta: { page },
+    })),
+  });
+  const plan = parseKnowledgeQueryV5(
+    'FROM chunk WHERE meta.page = 0 SEARCH "refund"'
+  );
+  const expected = queryKnowledgeImageV5(image, structuredClone(plan));
+  const first = queryKnowledgeImageV5(image, plan);
+
+  plan.search = 'shipping';
+  plan.filters[0].value = 1;
+  const second = queryKnowledgeImageV5(image, plan);
+  assert.deepEqual(first, expected);
+  assert.equal(second.plan.search, 'shipping');
+  assert.equal(second.hits.length, 1);
+  verifyKnowledgeQueryResultV5(image, first);
+  verifyKnowledgeQueryResultV5(image, second);
+});
+
+test('V5 queries read a plan object once and fail closed when it cannot be read', () => {
+  const image = createKnowledgeImageV5({
+    objects: ['refund policy', 'shipping policy'].map((text) => ({
+      kind: 'chunk',
+      bytes: new TextEncoder().encode(text),
+      meta: {},
+    })),
+  });
+  const base = parseKnowledgeQueryV5('FROM chunk SEARCH "refund"');
+  const expected = queryKnowledgeImageV5(image, base);
+
+  let reads = 0;
+  const changing = Object.defineProperty({ ...base }, 'search', {
+    enumerable: true,
+    get: () => (reads++ === 0 ? 'refund' : 'shipping'),
+  });
+  const result = queryKnowledgeImageV5(image, changing);
+  assert.equal(reads, 1);
+  assert.deepEqual(result, expected);
+  verifyKnowledgeQueryResultV5(image, result);
+
+  const revoked = (target) => {
+    const { proxy, revoke } = Proxy.revocable(target, {});
+    revoke();
+    return proxy;
+  };
+  const looped = { ...base };
+  looped.extra = looped;
+  for (const [name, plan] of [
+    ['plan', revoked({ ...base })],
+    ['filters', { ...base, filters: revoked([]) }],
+    ['filter', { ...base, filters: [revoked({})] }],
+    ['extra field', { ...base, extra: revoked({}) }],
+    ['sparse array', { ...base, extra: new Array(2 ** 32 - 1) }],
+    ['loop', looped],
+  ]) {
+    assert.throws(
+      () => queryKnowledgeImageV5(image, plan),
+      { name: 'Error', message: 'Malformed V5 query plan.' },
+      name
+    );
+  }
+
+  // The copy of a built-in must not pass as a plain object.
+  const index = createKnowledgeQueryIndexV5(image);
+  for (const builtIn of [
+    () => new Map(),
+    () => new Error('x'),
+    () => Promise.resolve(),
+    () => new WeakRef({}),
+    () => new FinalizationRegistry(() => {}),
+  ]) {
+    for (const prototype of [null, Object.prototype]) {
+      const strip = (fields) =>
+        Object.setPrototypeOf(Object.assign(builtIn(), fields), prototype);
+      const filter = { field: 'kind', op: '=', value: 'chunk' };
+      for (const plan of [strip(base), { ...base, filters: [strip(filter)] }]) {
+        for (const given of [undefined, index]) {
+          assert.throws(() => queryKnowledgeImageV5(image, plan, given), {
+            message: 'Malformed V5 query plan.',
+          });
+        }
+      }
+    }
+  }
+
+  // Bytes are found by their internal slot: a prototype alone is not enough.
+  const extra = new Uint8Array([1, 2]);
+  const withBytes = queryKnowledgeImageV5(image, { ...base, extra });
+  extra[0] = 9;
+  assert.deepEqual(withBytes.plan.extra, new Uint8Array([1, 2]));
+  verifyKnowledgeQueryResultV5(image, withBytes);
+  assert.throws(
+    () =>
+      queryKnowledgeImageV5(image, {
+        ...base,
+        extra: Object.create(Uint8Array.prototype),
+      }),
+    /Unsupported V5 CBOR value/
   );
 });
 
@@ -389,6 +587,43 @@ test('V5 EQL joins match identical string values that contain capitals', () => {
   assert.deepEqual(joined['docs/Guide.md'], [sourceFor('docs/Guide.md')]);
   assert.deepEqual(joined['notes.md'], [sourceFor('notes.md')]);
   verifyKnowledgeQueryResultV5(image, result);
+});
+
+test('V5 EQL finds an object kind with capital letters', () => {
+  const encode = (text) => new TextEncoder().encode(text);
+  const image = createKnowledgeImageV5({
+    objects: [
+      { kind: 'Policy', bytes: encode('refund policy'), meta: { team: 'a' } },
+      { kind: 'policy', bytes: encode('travel policy'), meta: { team: 'b' } },
+      { kind: 'chunk', bytes: encode('refund note'), meta: { team: 'a' } },
+    ],
+  });
+  const index = createKnowledgeQueryIndexV5(image);
+  const idOf = (kind) => image.objects.find((item) => item.kind === kind).id;
+  const kindsFound = (query) => {
+    const scanned = queryKnowledgeImageV5(image, query);
+    const indexed = queryKnowledgeImageV5(image, query, index);
+    assert.deepEqual(indexed, scanned);
+    return scanned.hits.map((hit) => hit.kind).sort();
+  };
+  const plan = parseKnowledgeQueryV5('FROM policy');
+  for (const query of [
+    'FROM Policy',
+    'FROM policy',
+    'FROM * WHERE kind = "Policy"',
+    { ...plan, kind: 'Policy' },
+  ])
+    assert.deepEqual(kindsFound(query), ['Policy', 'policy']);
+  assert.deepEqual(kindsFound('FROM Policy SEARCH "refund"'), ['Policy']);
+  assert.deepEqual(kindsFound('FROM Chunk'), ['chunk']);
+  assert.deepEqual(kindsFound('FROM note'), []);
+  assert.deepEqual(
+    queryKnowledgeImageV5(
+      image,
+      'FROM chunk JOIN Policy ON meta.team = meta.team'
+    ).hits.map((hit) => hit.joinedObjectIds),
+    [[idOf('Policy')]]
+  );
 });
 
 function textPlan(terms, mode = 'all', rank = 'relevance') {

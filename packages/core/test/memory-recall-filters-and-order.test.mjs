@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createCortex, recall, remember } from '../dist/index.js';
+import {
+  consolidateMemories,
+  createCortex,
+  matchesMemoryLabels,
+  recall,
+  remember,
+} from '../dist/index.js';
 
 function makeCortexWithMemories() {
   const c0 = createCortex({ actor: 'alice', now: () => 100 });
@@ -55,12 +61,75 @@ test('recall rejects NaN/non-finite numeric filters, sparse/non-string filter li
   );
 });
 
+test('a filter whose names have no letter or digit matches no memory', () => {
+  const cortex = makeCortexWithMemories();
+  const both = ['Alpha deployment checklist', 'Beta incident timeline'];
+  const found = (filter) =>
+    recall(cortex, 'alpha beta', filter)
+      .map((hit) => hit.text)
+      .sort();
+  const consolidated = (filter) =>
+    consolidateMemories(cortex, filter).map((doc) => doc.text);
+
+  for (const field of ['kind', 'labels', 'namespace', 'source']) {
+    for (const names of ['🏠', ['🏠', '⭐'], ['', '***']]) {
+      assert.deepEqual(found({ [field]: names }), [], field);
+      if (field === 'source') continue; // consolidateMemories() has no source
+      assert.deepEqual(consolidated({ [field]: names }), [], field);
+    }
+    // A blank name is still no filter.
+    for (const names of ['', '   ', [], ['']]) {
+      assert.deepEqual(found({ [field]: names }), both, field);
+      assert.deepEqual(consolidated({ [field]: names }), both, field);
+    }
+  }
+
+  // The other names of the filter still count.
+  assert.deepEqual(found({ namespace: ['🏠', 'team.beta'] }), [both[1]]);
+  assert.deepEqual(consolidated({ namespace: ['🏠', 'team.beta'] }), [both[1]]);
+  assert.deepEqual(found({ labels: ['⭐', 'ops'] }), both);
+
+  assert.equal(matchesMemoryLabels(['ops'], '⭐'), false);
+  assert.equal(matchesMemoryLabels(['ops'], ['⭐', 'ops']), true);
+  assert.equal(matchesMemoryLabels(['ops'], []), true);
+});
+
 test('recall returns empty results when only blank or empty filters are supplied', () => {
   const cortex = makeCortexWithMemories();
   assert.deepEqual(recall(cortex, '', { kind: [] }), []);
   assert.deepEqual(recall(cortex, '', { namespace: '   ' }), []);
   assert.deepEqual(recall(cortex, '', { source: '!!!' }), []);
   assert.deepEqual(recall(cortex, '', { labels: [] }), []);
+});
+
+test('recall keeps the query when kind, label, namespace, or source filters are set', () => {
+  const cortex = makeCortexWithMemories();
+  const texts = (query, opts) =>
+    recall(cortex, query, opts).map((hit) => hit.text);
+
+  // Every filter lets both memories through.
+  for (const filter of [
+    { kind: 'note' },
+    { labels: 'ops' },
+    { namespace: 'team' },
+    { source: ['runbook', 'report'] },
+    { kind: 'note', labels: 'ops', namespace: 'team' },
+  ]) {
+    assert.deepEqual(texts('checklist', filter), [
+      'Alpha deployment checklist',
+    ]);
+    assert.deepEqual(texts('vacation', filter), []);
+    // Without a query the filter alone lists the memories.
+    assert.equal(texts('', filter).length, 2);
+  }
+
+  // A query can still match only the metadata of the filtered field.
+  assert.deepEqual(texts('runbook', { source: ['runbook', 'report'] }), [
+    'Alpha deployment checklist',
+  ]);
+  assert.deepEqual(texts('beta', { namespace: 'team' }), [
+    'Beta incident timeline',
+  ]);
 });
 
 test('recall orders tie-break IDs by UTF-16 code units rather than host locale', () => {

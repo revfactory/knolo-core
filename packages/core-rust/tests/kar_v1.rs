@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use knolo_core_rust::{
-    create_kar_dossier_v5, evaluate_kar_v5, verify_kar_dossier_v5, verify_kar_v5,
+    create_kar_dossier_v5, evaluate_kar_v5, migrate_v4_to_v5, verify_kar_dossier_v5, verify_kar_v5,
 };
 
 #[test]
@@ -187,9 +187,118 @@ fn public_kar_v1_vectors_match() {
     }
 }
 
+/// Seven long passages, two of them for the same requirement. The mean of
+/// fifteen Jaccard parts passes `i128`. Expected roots come from `evaluateKar`.
+#[test]
+fn redundancy_of_a_wide_cover_matches_typescript() {
+    let texts: Vec<String> = (0..7)
+        .map(|doc| {
+            let words: Vec<String> = (0..101 + doc * 13)
+                .map(|word| format!("w{}", word + doc * 17))
+                .collect();
+            words.join(" ")
+        })
+        .collect();
+    let blocks: Vec<String> = texts
+        .iter()
+        .map(|text| {
+            format!(r#"{{"text":"{text}","heading":null,"docId":null,"namespace":null,"len":1}}"#)
+        })
+        .collect();
+    let mut pack = Vec::new();
+    for section in [
+        r#"{"version":3,"stats":{"docs":7,"blocks":7,"terms":0}}"#,
+        "[]",
+        "",
+        &format!("[{}]", blocks.join(",")),
+    ] {
+        pack.extend_from_slice(&(section.len() as u32).to_le_bytes());
+        pack.extend_from_slice(section.as_bytes());
+    }
+    let migrated = migrate_v4_to_v5(&pack).expect("legacy pack");
+    assert_eq!(
+        migrated.state_root,
+        "sha256-46653266a5654a048c8d1e42d5ac5f79b67abbe360534f9031990adecda7ec98"
+    );
+    let bindings: Vec<String> = migrated
+        .mappings
+        .iter()
+        .enumerate()
+        .map(|(index, mapping)| {
+            format!(
+                r#"{{"id":"b{index}","nodeId":"b","evidenceId":"{}","requirements":["r{}"]}}"#,
+                mapping.chunk_object,
+                index % 6
+            )
+        })
+        .collect();
+    let knowledge_root = "sha256-988b02ed8707c948315a5db4d0b795005dbc60f9790a9b919084c10ebd755223";
+    let sidecar = format!(
+        r#"{{"version":1,"stateRoot":"{}","objectRoot":"sha256-03758225473a982cc45371bfa9923fd9b564d920c6066f8779dd0d6580a6d2d3","commitDigest":"sha256-63ecfef7319a26045a279625c6512c65de24f7770b4b59e4687db8bfb438e0cb","knowledgeRoot":"{knowledge_root}","graph":{{"version":1,"knowledgeRoot":"{knowledge_root}","provenance":{{"producer":"test"}},"nodes":[{{"id":"a"}},{{"id":"b"}}],"relations":[{{"id":"r","from":"a","relation":"permits","to":"b"}}],"bindings":[{}]}}}}"#,
+        migrated.state_root,
+        bindings.join(",")
+    );
+    let plan = r#"{"version":1,"anchor":{"mode":"recompute","procedure":"member-id-v1"},"frontierMap":{"permits":"F_S"},"depth":1,"cardinalityBound":6,"coverageMode":"requirements","requirements":{"F_S":["r0","r1","r2","r3","r4","r5"],"F_O":[],"F_Q":[],"F_T":[],"F_A":[]},"floors":{"F_S":"1","F_O":"0","F_Q":"0","F_T":"0","F_A":"0"},"profile":"minimum-cover-redundancy-v1","asOf":"2026-01-01","minAuthority":null,"bounds":{"maxAnchorNodes":8,"maxClosureNodes":8,"maxClosureEdges":8,"maxFrontierEvidence":8,"maxRequirementsPerFrontier":8,"maxEvidenceBindings":8,"maxCoverVisits":1000},"lexical":null}"#;
+
+    let evaluation = evaluate_kar_v5(&migrated.image, &sidecar, "a", plan)
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    assert_eq!(evaluation.status, "SATISFIED");
+    assert!(evaluation.json.contains(
+        r#""redundancy":{"denominator":1.2697834105095421e+23,"numerator":5.6851548383226295e+22}"#
+    ));
+    assert_eq!(
+        evaluation.kar_root,
+        "sha256-40aaf66a1ce33772df5ed3ac85adfb485bba7876ce19f23aed7e188d38ef2b25"
+    );
+    let verdict = verify_kar_v5(&migrated.image, &sidecar, "a", plan, &evaluation.json);
+    assert!(verdict.ok, "{} {}", verdict.code, verdict.reason);
+}
+
 fn decode_hex(text: &str) -> Vec<u8> {
     assert!(text.len() % 2 == 0, "image hex length");
     (0..text.len()).step_by(2).map(|index| u8::from_str_radix(&text[index..index + 2], 16).expect("image hex")).collect()
+}
+
+/// `createKarSession` rejects such a sidecar before it evaluates the plan.
+#[test]
+fn sidecar_naming_evidence_outside_the_image_is_rejected() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kar-v1/cases.json");
+    let manifest = parse_json(&fs::read_to_string(path).expect("KAR v1 fixtures"));
+    let case = json_array(manifest.get("cases").unwrap())
+        .iter()
+        .find(|case| case.get("id").and_then(Json::as_str) == Some("support"))
+        .expect("support fixture");
+    let image = decode_hex(case.get("imageHex").and_then(Json::as_str).unwrap());
+    let sidecar = stringify(case.get("sidecar").unwrap());
+    let plan = stringify(case.get("plan").unwrap());
+    let proposition = case.get("proposition").and_then(Json::as_str).unwrap();
+    let honest = create_kar_dossier_v5(&image, &sidecar, proposition, &plan).unwrap();
+
+    let bindings = case.get("sidecar").and_then(|item| item.get("graph")).and_then(|item| item.get("bindings"));
+    let evidence_id = json_array(bindings.unwrap())[0].get("evidenceId").and_then(Json::as_str).unwrap();
+    let forged = sidecar.replace(evidence_id, &format!("sha256-{}", "f".repeat(64)));
+    let message = "The committed evidence graph names evidence that is not in this image.";
+
+    let evaluated = evaluate_kar_v5(&image, &forged, proposition, &plan).err().expect("evaluation");
+    assert_eq!((evaluated.code.as_str(), evaluated.message.as_str()), ("KAR_GRAPH_NOT_BOUND", message));
+    let dossier = create_kar_dossier_v5(&image, &forged, proposition, &plan).err().expect("dossier");
+    assert_eq!((dossier.code.as_str(), dossier.message.as_str()), ("KAR_GRAPH_NOT_BOUND", message));
+    for verdict in [
+        verify_kar_v5(&image, &forged, proposition, &plan, &honest.evaluation_json),
+        verify_kar_dossier_v5(
+            &image,
+            &forged,
+            proposition,
+            &plan,
+            &honest.manifest_json,
+            &honest.certificate_json,
+            &honest.evaluation_json,
+            Some(&honest.markdown),
+        ),
+    ] {
+        assert!(!verdict.ok);
+        assert_eq!((verdict.code.as_str(), verdict.reason.as_str()), ("KAR_GRAPH_NOT_BOUND", message));
+    }
 }
 
 fn tamper_kar_root(evaluation_json: &str) -> String {

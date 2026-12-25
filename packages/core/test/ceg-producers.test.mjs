@@ -54,6 +54,43 @@ test('domain packs preserve support, opposition, qualification, time, authority,
   }
 });
 
+test('wrapped text gives the same phrase matches as one line', () => {
+  const run = (id, text) => {
+    const result = runRuleProducer({
+      pack: domain(id).pack,
+      image: imageFrom('ceg-producers', [{ source: 'doc.md', text }]).bytes,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+    return result.run;
+  };
+  const matches = (id, text) => run(id, text).observations
+    .map((item) => [item.ruleId, text.slice(item.span.start, item.span.end)]);
+  for (const gap of ['\n', '\r\n', '\n  ', '  ', '\t', '\u00a0']) {
+    // "must" with excludePattern "must not" asked for the step that the text forbids.
+    const barred = `The operator must${gap}not start the pump.`;
+    assert.deepEqual(matches('operations-v2', barred), [['operations.state.barred.v1', `must${gap}not start`]]);
+    assert.deepEqual(run('operations-v2', barred).fragment.relations.map((item) => item.type), ['prohibits']);
+    assert.deepEqual(matches('contracts', `Either party may${gap}terminate.`), [['contracts.termination.permission.v1', `may${gap}terminate`]]);
+  }
+  // Only the "must" in the excluded text is dropped, not another one on the same lines.
+  assert.deepEqual(
+    matches('operations-v2', 'The operator must wait and must\nnot open it. The operator must call.').map(([id]) => id),
+    ['operations.step.must.v2', 'operations.step.must.v2'],
+  );
+  // An empty line ends the phrase.
+  assert.deepEqual(matches('contracts', 'Either party may\n\nterminate.'), []);
+  assert.deepEqual(matches('contracts', 'Either party may\r\n\r\nterminate.'), []);
+  // A blank before the phrase is one blank, so an indented line gives one match.
+  const pack = domain('contracts').pack;
+  const rule = { ...pack.rules.find((item) => item.id === 'contracts.termination.permission.v1'), pattern: ' may terminate' };
+  const indented = runRuleProducer({
+    pack: { ...pack, rules: [rule] },
+    image: imageFrom('ceg-producers', [{ source: 'doc.md', text: `Either party:\n${' '.repeat(200)}may\nterminate.` }]).bytes,
+  });
+  assert.equal(indented.ok, true, JSON.stringify(indented.diagnostics));
+  assert.deepEqual(indented.run.observations.map((item) => item.excerpt), [' may\nterminate']);
+});
+
 test('exact phrases skip excluded lines before counting matches', () => {
   const interpreted = interpretDomainPack({
     format: 'ceg-domain-1',
@@ -81,6 +118,41 @@ test('exact phrases skip excluded lines before counting matches', () => {
   assert.ok(overflow.diagnostics.some((item) => item.code === 'CEG_PRODUCER_RULE_LIMIT'));
 });
 
+test('exact phrases do not match inside a word with accented letters', () => {
+  const found = (pattern, text) => {
+    const interpreted = interpretDomainPack({
+      format: 'ceg-domain-1',
+      id: 'accents',
+      version: 1,
+      conceptKinds: [{ id: 'record' }],
+      concepts: [{ name: 'record', kind: 'record' }],
+      relations: [],
+      rules: [{ id: 'record.v1', autoAccept: true, concept: 'record', kind: 'phrase', pattern }],
+      planTemplates: {},
+    });
+    const image = imageFrom('ceg-producers', [{ source: 'doc.md', text }]).bytes;
+    return runRuleProducer({ pack: interpreted.pack, image }).run.observations.map((item) => item.span.start);
+  };
+
+  assert.deepEqual(found('altera', 'A alteração altera o contrato.'), [12]);
+  assert.deepEqual(found('tat', 'état, tat.'), [6]);
+  // The same words with separate accents, as in text from macOS or a PDF.
+  assert.deepEqual(found('resume', 'resume\u0301, resume.'), [9]);
+  assert.deepEqual(found('tat', 'e\u0301tat, tat.'), [7]);
+
+  // A phrase with accents, or next to other signs, still matches.
+  assert.deepEqual(found('alteração', '(alteração)'), [1]);
+  assert.deepEqual(found('artigo 5', 'artigo 5º'), [0]);
+  // These scripts join words, so a phrase may touch the next letters.
+  assert.deepEqual(found('영수증', '영수증이 필요합니다.'), [0]);
+  assert.deepEqual(found('API', 'API를 씁니다.'), [0]);
+  assert.deepEqual(found('收据', '请保留收据。'), [3]);
+  assert.deepEqual(found('領収書', '領収書が必要です。'), [0]);
+  assert.deepEqual(found('株式会社', '株式会社Ａ'), [0]);
+  assert.deepEqual(found('договор', 'по договору'), [3]);
+  assert.deepEqual(found('العقد', 'والعقد'), [1]);
+});
+
 test('an exact rule over its match cap fails the run instead of truncating', () => {
   const pack = (count) => interpretDomainPack({
     format: 'ceg-domain-1',
@@ -102,6 +174,43 @@ test('an exact rule over its match cap fails the run instead of truncating', () 
   assert.equal(overCap.diagnostics.some((item) => item.code === 'CEG_PRODUCER_RULE_LIMIT'), true);
 });
 
+test('a clause sentence keeps numbers, versions, and domain names whole', () => {
+  const run = (text) => {
+    const result = runRuleProducer({
+      pack: {
+        format: 'ceg-domain-1',
+        id: 'clause-dots',
+        version: 1,
+        conceptKinds: [{ id: 'record' }],
+        concepts: [{ name: 'record', kind: 'record' }],
+        relations: [],
+        rules: [{ id: 'record.v1', autoAccept: true, concept: 'record', kind: 'clause', pattern: 'party-modal-verb' }],
+        planTemplates: {},
+      },
+      image: imageFrom('ceg-producers', [{ source: 'doc.md', text }]).bytes,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+    const spans = result.run.observations.map((item) => item.span).sort((a, b) => a.start - b.start);
+    return spans.map((span) => text.slice(span.start, span.end));
+  };
+  for (const sentence of [
+    'The Supplier must deliver the goods within 2.5 days.',
+    'The buyer shall pay .5 percent of the price.',
+    'The buyer shall pay the fee in Section 4.2.1 of this Agreement!',
+    'The client must use version v1.2.3 of the tool.',
+    'The client must write to sales@example.com every year.',
+    'The client must open https://example.com/a?b=1 first.',
+  ]) {
+    assert.deepEqual(run(sentence), [sentence]);
+    assert.deepEqual(run(`${sentence} The buyer shall pay fees.`), [sentence, 'The buyer shall pay fees.']);
+  }
+  // A real stop still ends the sentence, also after a number or with no space behind it.
+  assert.deepEqual(
+    run('The buyer shall pay in 2025. The buyer shall pay fees.The buyer shall pay taxes.2 The buyer shall wait here.'),
+    ['The buyer shall pay in 2025.', 'The buyer shall pay fees.', 'The buyer shall pay taxes.', '2 The buyer shall wait here.'],
+  );
+});
+
 test('metadataExists matches a present key even when its value is empty', () => {
   const image = imageFrom('ceg-producers', [
     { source: 'doc.md', text: 'plain text', meta: { flag: '' } },
@@ -120,6 +229,43 @@ test('metadataExists matches a present key even when its value is empty', () => 
   const ran = runRuleProducer({ pack: interpreted.pack, image: image.bytes });
   assert.equal(ran.ok, true);
   assert.equal(ran.run.observations.length, 1);
+});
+
+test('rules and selectors read integer and boolean metadata', () => {
+  const { pack } = domain('contracts');
+  const run = (authority) => {
+    const image = imageFrom('ceg-producers', [
+      { source: 'msa.md', text: 'The customer may terminate this agreement.', meta: { authority } },
+    ]);
+    const ran = runRuleProducer({ pack, image: image.bytes });
+    assert.equal(ran.ok, true, JSON.stringify(ran.diagnostics));
+    return ran.run.fragment.bindings;
+  };
+  const bindings = run(80);
+  assert.ok(bindings.length > 0);
+  assert.deepEqual(bindings.map((item) => item.authority), bindings.map(() => 80));
+  assert.deepEqual(
+    bindings.map((item) => item.authority),
+    run('80').map((item) => item.authority)
+  );
+  // A negative integer is not an authority.
+  assert.deepEqual(run(-1).map((item) => item.authority), bindings.map(() => undefined));
+
+  const image = imageFrom('ceg-producers', [
+    { source: 'policy.md', text: 'Version one.', meta: { version: 1, reviewed: false } },
+    { source: 'policy.md', text: 'Version two.', meta: { version: 2, reviewed: true } },
+  ]);
+  const compiled = compileCegSource({
+    image: image.bytes,
+    source: {
+      format: 'ceg-source-1',
+      concepts: { policy: {} },
+      evidence: { current: { meta: { source: 'policy.md', version: '2', reviewed: 'true' } } },
+      relations: [],
+      bindings: [{ concept: 'policy', evidence: 'current', requirements: ['policy'] }],
+    },
+  });
+  assert.equal(compiled.ok, true, JSON.stringify(compiled.diagnostics));
 });
 
 test('section match limits require the target heading', () => {
@@ -147,6 +293,42 @@ test('section match limits require the target heading', () => {
   const overflow = run('# Step\n# Step\n# Procedure');
   assert.equal(overflow.ok, false);
   assert.ok(overflow.diagnostics.some((item) => item.code === 'CEG_PRODUCER_RULE_LIMIT'));
+});
+
+test('a sentence on its own line is not a heading in any script', () => {
+  for (const [heading, first, second, pattern] of [
+    ['Refunds', 'Refunds arrive within three days.', 'You need the receipt.', 'receipt'],
+    ['退款', '退款将在三个工作日内完成。', '请保留收据。', '收据'],
+    ['返金', '本当に三日で返金されますか？', '領収書が必要です。', '領収書'],
+    ['환불', '환불은 3일 안에 됩니다.', '영수증이 필요합니다.', '영수증'],
+    ['धनवापसी', 'धनवापसी में तीन दिन लगते हैं।', 'रसीद रखें।', 'रसीद'],
+  ]) {
+    const interpreted = interpretDomainPack({
+      format: 'ceg-domain-1',
+      id: 'heading-context',
+      version: 1,
+      conceptKinds: [{ id: 'record' }],
+      concepts: [{ name: 'record', kind: 'record' }],
+      relations: [],
+      rules: [{
+        id: 'record.v1', autoAccept: true, concept: 'record',
+        kind: 'phrase', pattern, headingContext: heading,
+      }],
+      planTemplates: {},
+    });
+    assert.equal(interpreted.ok, true, JSON.stringify(interpreted.diagnostics));
+    const excerpts = (text) => {
+      const result = runRuleProducer({
+        pack: interpreted.pack,
+        image: imageFrom('ceg-producers', [{ source: 'doc.md', text }]).bytes,
+      });
+      assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+      return result.run.observations.map((item) => item.excerpt);
+    };
+    assert.deepEqual(excerpts(`# ${heading}\n\n${first}\n${second}`), [pattern]);
+    assert.deepEqual(excerpts(`${heading}\n\n${first}\n${second}`), [pattern]);
+    assert.deepEqual(excerpts(`# ${heading}\n\n${first}\n\n# ABC\n\n${second}`), []);
+  }
 });
 
 test('rule order, metadata key order, and cache hits stay byte-identical', () => {
@@ -199,6 +381,54 @@ test('a producer fragment compiles only through the frozen compiler', async () =
   assert.equal(verdict.ok, true);
 });
 
+test('a clause sentence can go over the lines of one paragraph', () => {
+  const run = (pattern, text, extra = {}) => {
+    const result = runRuleProducer({
+      pack: {
+        format: 'ceg-domain-1',
+        id: 'clause-lines',
+        version: 1,
+        conceptKinds: [{ id: 'record' }],
+        concepts: [{ name: 'record', kind: 'record' }],
+        relations: [],
+        rules: [{ id: 'record.v1', autoAccept: false, concept: 'record', kind: 'clause', pattern, ...extra }],
+        planTemplates: {},
+      },
+      image: imageFrom('ceg-producers', [{ source: 'doc.md', text }]).bytes,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+    return result.run.observations.map((item) => {
+      assert.equal(text.slice(item.span.start, item.span.end), item.excerpt);
+      return item.excerpt;
+    });
+  };
+  for (const eol of ['\n', '\r\n']) {
+    const duty = `The Supplier shall${eol}deliver the goods.`;
+    assert.deepEqual(run('party-modal-verb', `${eol}# Delivery${eol}${eol}${duty} Thank you.`), [duty]);
+    assert.deepEqual(run('party-modal-verb', `- The Supplier shall${eol}  deliver the goods.`), [`- The Supplier shall${eol}  deliver the goods.`]);
+    const condition = `The Customer shall pay all fees,${eol}unless the parties agree otherwise in this${eol}Agreement.`;
+    assert.deepEqual(run('condition-main', condition), [condition]);
+    assert.deepEqual(run('condition-main', condition, { excludePattern: 'in this Agreement' }), []);
+    // A line that matches on its own stays the match.
+    assert.deepEqual(run('party-modal-verb', condition), ['The Customer shall pay all fees,']);
+  }
+  // Other blocks do not go on in the next line.
+  for (const text of [
+    'The Supplier shall\n\ndeliver the goods.',
+    '# The Supplier shall\ndeliver the goods.',
+    'The Supplier shall\n# deliver the goods.',
+    '- The Supplier shall\n- deliver the goods.',
+    'The Supplier shall\n(a) deliver the goods.',
+    '| The Supplier shall |\n| deliver the goods. |',
+    '```\nThe Supplier shall\ndeliver the goods.\n```',
+  ]) {
+    assert.deepEqual(run('party-modal-verb', text), [], text);
+  }
+  // The 200 sentences still end at the same place, so a long document does not reach the match limit.
+  const long = Array.from({ length: 150 }, (_, index) => `${index + 1}. The Supplier shall deliver the goods in\nAnnex ${index + 1} to the Customer at the agreed\ntime and place.`).join('\n\n');
+  assert.equal(run('party-modal-verb', long).length, 67);
+});
+
 test('review states admit only accepted proposals', () => {
   const loaded = domain('generic');
   const image = imageFrom('ceg-producers', [{ source: 'note.md', text: 'The record is related to the topic.\n', meta: { type: 'record' } }]);
@@ -238,6 +468,32 @@ test('review states admit only accepted proposals', () => {
   assert.equal(explainCegProposal(tampered, proposal.id).ok, false);
 });
 
+test('merging producer fragments reads each fragment a fixed number of times', () => {
+  let reads = 0;
+  const parts = Array.from({ length: 200 }, (_, index) => {
+    const concepts = { [`clause-${index}`]: {}, agreement: {} };
+    return {
+      get concepts() {
+        reads += 1;
+        return concepts;
+      },
+      evidence: { [`item-${index}`]: { objectId: `object-${index}` } },
+      relations: [{ from: 'agreement', type: 'permits', to: `clause-${index}` }],
+      bindings: [{ concept: `clause-${index}`, evidence: `item-${index}`, requirements: ['right'] }],
+      requirements: ['right'],
+    };
+  });
+  const merged = mergeProducerFragments(parts.map((_, index) => parts[(index * 73) % parts.length]));
+  // One read for the sorted text, one for the names, and one per concept.
+  assert.equal(reads <= parts.length * 4, true, `${reads} reads for ${parts.length} fragments`);
+  assert.deepEqual(merged, mergeProducerFragments(parts));
+  assert.deepEqual(merged.diagnostics, []);
+  assert.equal(Object.keys(merged.source.concepts).length, 201);
+  assert.equal(merged.source.relations.length, 200);
+  assert.equal(merged.source.bindings.length, 200);
+  assert.deepEqual(merged.source.requirements, ['right']);
+});
+
 test('merge keeps both sides of a conflict and ignores fragment order', () => {
   const left = { concepts: { agreement: { label: 'Zebra' }, termination: {} }, relations: [{ from: 'agreement', type: 'permits', to: 'termination' }], evidence: { a: { objectId: 'sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } } };
   const right = { concepts: { agreement: { label: 'Alpha' } }, relations: [{ from: 'agreement', type: 'prohibits', to: 'termination' }], evidence: { a: { objectId: 'sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } } };
@@ -248,6 +504,40 @@ test('merge keeps both sides of a conflict and ignores fragment order', () => {
   assert.equal(forward.source.relations.length, 2);
   assert.equal(forward.diagnostics.some((item) => item.code === 'CEG_PRODUCER_CONCEPT_DIVERGENCE'), true);
   assert.equal(forward.diagnostics.some((item) => item.code === 'CEG_PRODUCER_RELATION_CONFLICT'), false);
+});
+
+test('ignoreCase matches exact, heading and section patterns in any letter case', () => {
+  const excerpts = (rule, text) => {
+    const interpreted = interpretDomainPack({
+      format: 'ceg-domain-1',
+      id: 'ignore-case',
+      version: 1,
+      conceptKinds: [{ id: 'record' }],
+      concepts: [{ name: 'record', kind: 'record' }],
+      relations: [],
+      rules: [{ id: 'record.v1', autoAccept: true, concept: 'record', ...rule }],
+      planTemplates: {},
+    });
+    assert.equal(interpreted.ok, true);
+    const result = runRuleProducer({
+      pack: interpreted.pack,
+      image: imageFrom('ceg-producers', [{ source: 'doc.md', text }]).bytes,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+    for (const { span, excerpt } of result.run.observations) assert.equal(text.slice(span.start, span.end), excerpt);
+    return result.run.observations.map((item) => item.excerpt);
+  };
+  // The upper case of \u00df is "SS", so it must not move the span.
+  const refunds = 'Stra\u00dfe store. Gift cards (used) must not be refunded.\nDraft: gift cards (used) stay out.';
+  const phrase = { kind: 'phrase', pattern: 'gift cards (used)', excludePattern: 'draft' };
+  assert.deepEqual(excerpts({ ...phrase, ignoreCase: true }, refunds), ['Gift cards (used)']);
+  assert.deepEqual(excerpts(phrase, refunds), ['gift cards (used)']);
+
+  const sop = '# PROCEDURE\n# Step';
+  const section = { kind: 'section', pattern: 'step', targetPattern: 'Procedure' };
+  assert.deepEqual(excerpts({ ...section, ignoreCase: true }, sop), ['# Step']);
+  assert.deepEqual(excerpts(section, sop), []);
+  assert.deepEqual(excerpts({ kind: 'heading', pattern: 'STEP', ignoreCase: true }, sop), ['# Step']);
 });
 
 test('regex packs reject catastrophic patterns and do not execute them', () => {
@@ -314,6 +604,27 @@ test('a regex date rule captures its date like an exact one', () => {
   });
 });
 
+test('a date cue does not take a date from another sentence', () => {
+  const window = (text) => {
+    const result = runRuleProducer({
+      pack: domain('contracts').pack,
+      image: imageFrom('ceg-producers', [{ source: 'lease.md', text: `The tenant may terminate this lease. ${text}` }]).bytes,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+    const [binding] = result.run.fragment.bindings;
+    return [binding.validFrom, binding.validUntil, ...result.run.diagnostics.map((item) => item.code)];
+  };
+  const missing = 'CEG_PRODUCER_INCOMPLETE_REFERENCE';
+  assert.deepEqual(window('It stays in force until either party ends it. Last reviewed on 2024-01-05.'), [undefined, undefined, missing]);
+  assert.deepEqual(window('It needs effective notice.\n\n## Signatures\n\nSigned on 2024-01-05.'), [undefined, undefined, missing]);
+  assert.deepEqual(window('It is effective 2026-01-01 until further notice. Next review: 2027-03-01.'), ['2026-01-01', undefined, missing]);
+
+  const stated = ['2026-01-01', '2026-12-31'];
+  assert.deepEqual(window('It is effective 2026-01-01 and runs until 2026-12-31. Signed on 2025-11-20.'), stated);
+  assert.deepEqual(window('It is effective Jan. 1 (2026-01-01), 9 a.m. Eastern time,\r\nuntil the end of\r\n2026-12-31.'), stated);
+  assert.deepEqual(window('Date effective\n\n2026-01-01\n\nIn force until\n\n2026-12-31'), stated);
+});
+
 test('frozen domain pack roots stay put when policyClass is optional', () => {
   const frozen = {
     contracts: 'sha256-f691628a70e0a28b6ddec59b7803c5326f7a17deddeb3c67af39516c382e4d07',
@@ -328,6 +639,29 @@ test('frozen domain pack roots stay put when policyClass is optional', () => {
     const loaded = domain(id);
     assert.equal(authoring.domainPackRoot(loaded.pack), root, id);
   }
+});
+
+test('a date right after a cue belongs to that cue only', () => {
+  const window = (text) => {
+    const result = runRuleProducer({
+      pack: domain('contracts').pack,
+      image: imageFrom('ceg-producers', [{ source: 'lease.md', text: `The tenant may terminate this lease. ${text}` }]).bytes,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+    const [binding] = result.run.fragment.bindings;
+    return [binding.validFrom, binding.validUntil, ...result.run.diagnostics.map((item) => item.code)];
+  };
+  const missing = 'CEG_PRODUCER_INCOMPLETE_REFERENCE';
+  assert.deepEqual(window('It is effective until 2026-12-31.'), [undefined, '2026-12-31', missing]);
+  assert.deepEqual(window('It is effective immediately and stays in force until (2026-12-31).'), [undefined, '2026-12-31', missing]);
+  assert.deepEqual(window('It runs until the amendment, effective 2026-01-01.'), ['2026-01-01', undefined, missing]);
+  assert.deepEqual(window('It is effective until 2026-12-31. The rent is effective 2026-01-01.'), ['2026-01-01', '2026-12-31', missing]);
+  assert.deepEqual(window('It is effective 2026-01-01 until 2026-12-31.'), ['2026-01-01', '2026-12-31']);
+  // This states a start, so it must not become an end date.
+  assert.deepEqual(window('It is not effective until 2026-03-01.'), [undefined, undefined, 'CEG_PRODUCER_INVALID_WINDOW']);
+  assert.deepEqual(window("It doesn't become effective until 2026-03-01."), [undefined, undefined, 'CEG_PRODUCER_INVALID_WINDOW']);
+  // No cue is right before the date, so neither gets it.
+  assert.deepEqual(window('It is effective until further notice from 2026-01-01.'), [undefined, undefined, 'CEG_PRODUCER_INVALID_WINDOW']);
 });
 
 test('clause match limits count only the requested heading', () => {
@@ -358,6 +692,48 @@ test('clause match limits count only the requested heading', () => {
   const overflow = run('# Payment\nThe buyer shall pay fees.\nThe buyer shall pay taxes.');
   assert.equal(overflow.ok, false);
   assert.ok(overflow.diagnostics.some((item) => item.code === 'CEG_PRODUCER_RULE_LIMIT'));
+});
+
+test('headingContext finds matches below lists, tables, and wrapped lines of its section', () => {
+  const run = (rule, text) => {
+    const interpreted = interpretDomainPack({
+      format: 'ceg-domain-1',
+      id: 'context',
+      version: 1,
+      conceptKinds: [{ id: 'record' }],
+      concepts: [{ name: 'record', kind: 'record' }],
+      relations: [],
+      rules: [{ id: 'record.v1', autoAccept: true, concept: 'record', headingContext: 'Refunds', ...rule }],
+      planTemplates: {},
+    });
+    const image = imageFrom('ceg-producers', [{ source: 'doc.md', text }]).bytes;
+    return runRuleProducer({ pack: interpreted.pack, image }).run.observations.map((item) => item.excerpt);
+  };
+  const phrase = { kind: 'phrase', pattern: 'may cancel' };
+  const clause = { kind: 'clause', pattern: 'party-modal-verb' };
+
+  for (const body of [
+    'The buyer may cancel the order.',
+    '- Keep the receipt\n- The buyer may cancel the order.',
+    '1. Keep the receipt\n2. The buyer may cancel the order.',
+    '| Step | Days |\n| --- | --- |\n| Refund | 3 |\n\nThe buyer may cancel the order.',
+    'After the delivery of the goods and\nthe invoice, the buyer may cancel the order.',
+    'Online orders\nThe buyer may cancel the order.',
+  ]) {
+    for (const text of [`# Shop\n\n## Refunds\n\n${body}`, `# Shop\n\n## Refunds\n\n${body}`.replace(/\n/g, '\r\n')]) {
+      assert.deepEqual(run(phrase, text), ['may cancel'], body);
+      assert.equal(run(clause, text).length, 1, body);
+    }
+    // Another Markdown heading still ends the section.
+    const next = `## Refunds\n\nSee below.\n\n## Orders\n\n${body}`;
+    assert.deepEqual(run(phrase, next), [], body);
+    assert.deepEqual(run(clause, next), [], body);
+  }
+  // So does one that is too long to be a context.
+  const long = `## Refunds\n\n## ${'Orders '.repeat(20)}\n\n- Keep the receipt\n- The buyer may cancel the order.`;
+  assert.deepEqual(run(phrase, long), []);
+  // A plain short line is still a heading.
+  assert.deepEqual(run(phrase, '# Shop\n\nRefunds\n\nThe buyer may cancel the order.'), ['may cancel']);
 });
 
 test('policy class keeps review and observation matches out of committed source', () => {

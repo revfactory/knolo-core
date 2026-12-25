@@ -42,6 +42,7 @@ import {
   type KnowledgeRunAuthorityVerificationV1,
 } from './knowledge_run_authority_v5.js';
 import type { KnowledgeRunV1 } from './knowledge_run_v5.js';
+import { ED25519_UNSUPPORTED, isUnsupportedAlgorithm } from './utils/ed25519_support.js';
 import {
   acceptKnowledgeExchangeTransferV1,
   exchangeDecisionPayloadV1,
@@ -55,6 +56,7 @@ import {
   type KnowledgeExchangeReceiptV1,
   type KnowledgeExchangeVerificationOptionsV1,
 } from './knowledge_exchange_v1.js';
+import type { CryptoKey, SubtleCrypto } from './utils/webcrypto_types.js';
 
 export type Ed25519AuthorityKeyV1 = {
   principal: string;
@@ -331,7 +333,8 @@ function makeEd25519VerifySignature(
     try {
       const publicKey = await subtle.importKey('raw', toOwnedArrayBuffer(snappedKey), { name: 'Ed25519' }, false, ['verify']);
       return await subtle.verify({ name: 'Ed25519' }, publicKey, toOwnedArrayBuffer(snappedSig), toOwnedArrayBuffer(snappedMsg));
-    } catch {
+    } catch (error) {
+      if (isUnsupportedAlgorithm(error)) throw new Error(ED25519_UNSUPPORTED);
       return false;
     }
   };
@@ -549,12 +552,14 @@ export async function exchangeKnowledgeSyncOverTransportWithEd25519(
   keyring: Ed25519AuthorityKeyringV1,
   replayCache: KnowledgeSyncReplayCacheV1,
   transport: KnowledgeSyncTransportV1,
-  now: number,
+  now: number | (() => number),
   cryptoLike?: { subtle: SubtleCrypto },
 ): Promise<KnowledgeSyncTransportExchangeResultV1> {
-  const { expectedKeyringRoot, resolveKey, verifySignature } = ed25519SyncVerifier(keyring, now, cryptoLike);
+  // A key is checked at the time its message was checked, not at a later reading of the clock.
+  let checkedAt = now as number;
+  const { expectedKeyringRoot, resolveKey, verifySignature } = ed25519SyncVerifier(keyring, () => checkedAt, cryptoLike);
   return exchangeKnowledgeSyncOverTransportV5(request, {
-    now,
+    now: typeof now === 'function' ? () => (checkedAt = now()) : now,
     expectedKeyringRoot,
     resolveKey,
     verifySignature,
@@ -687,12 +692,13 @@ function assertValidAuthorityKeyTimestamps(
   if (key.notBefore !== undefined && key.notAfter !== undefined && key.notBefore >= key.notAfter) throw new Error(`${label} keyring notBefore must be before notAfter.`);
 }
 
-function ed25519AuthorityVerifier(keyring: Ed25519AuthorityKeyringV1, now: number, cryptoLike: { subtle: SubtleCrypto } | undefined, label: string): { subtle: SubtleCrypto; expectedKeyringRoot: Digest | undefined; resolveKey: (principal: string, algorithm: string, keyId?: string) => Uint8Array | undefined; verifySignature: KnowledgeSyncMessageAsyncVerificationOptionsV1['verifySignature'] } {
+function ed25519AuthorityVerifier(keyring: Ed25519AuthorityKeyringV1, time: number | (() => number), cryptoLike: { subtle: SubtleCrypto } | undefined, label: string): { subtle: SubtleCrypto; expectedKeyringRoot: Digest | undefined; resolveKey: (principal: string, algorithm: string, keyId?: string) => Uint8Array | undefined; verifySignature: KnowledgeSyncMessageAsyncVerificationOptionsV1['verifySignature'] } {
   const subtle = resolveSubtle(cryptoLike, 'verification');
   const snapped = snapshotAuthorityKeyring(keyring);
   const resolveKey = (principal: string, algorithm: string, keyId?: string): Uint8Array | undefined => {
     const principalKeys = signerKeys(snapped, principal, algorithm, keyId, label);
     const signer = shownName(principal, 'this signer');
+    const now = typeof time === 'function' ? time() : time;
     if (keyId !== undefined) {
       const key = principalKeys[0];
       const publicKey = publicKeyBytes(key, signer, label);
@@ -726,7 +732,7 @@ function ed25519AuthorityVerifier(keyring: Ed25519AuthorityKeyringV1, now: numbe
   return { subtle, expectedKeyringRoot: snapped.keyringRoot, resolveKey, verifySignature };
 }
 
-function ed25519SyncVerifier(keyring: Ed25519AuthorityKeyringV1, now: number, cryptoLike?: { subtle: SubtleCrypto }): { subtle: SubtleCrypto; expectedKeyringRoot: Digest | undefined; resolveKey: (principal: string, algorithm: string, keyId?: string) => Uint8Array | undefined; verifySignature: KnowledgeSyncMessageAsyncVerificationOptionsV1['verifySignature'] } {
+function ed25519SyncVerifier(keyring: Ed25519AuthorityKeyringV1, now: number | (() => number), cryptoLike?: { subtle: SubtleCrypto }): { subtle: SubtleCrypto; expectedKeyringRoot: Digest | undefined; resolveKey: (principal: string, algorithm: string, keyId?: string) => Uint8Array | undefined; verifySignature: KnowledgeSyncMessageAsyncVerificationOptionsV1['verifySignature'] } {
   return ed25519AuthorityVerifier(keyring, now, cryptoLike, 'V5 sync');
 }
 

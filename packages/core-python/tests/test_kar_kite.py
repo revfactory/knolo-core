@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from pathlib import Path
@@ -16,6 +17,7 @@ from knolo import (
     verify_kar_dossier_v5,
     verify_kar_v5,
 )
+from knolo.errors import KarRunError
 from knolo.jsoncanon import canonicalize, parse_json, stringify
 from knolo.kite import certificate_json
 
@@ -26,6 +28,9 @@ KITE_CASES = ROOT / "packages/core-rust/tests/fixtures/kite-v1/cases.json"
 KITE_EXPECTED = ROOT / "conformance/kite/v1/expected.json"
 KITE_PUBLIC_WORLDS = (
     Path(__file__).resolve().parent / "fixtures" / "kite-public-worlds.json"
+)
+KAR_BYTE_ORDER_MARK = (
+    Path(__file__).resolve().parent / "fixtures" / "kar-byte-order-mark.json"
 )
 
 
@@ -132,6 +137,21 @@ def test_public_kar_v1_vectors_match() -> None:
         ), f"vector {index} {left['id']}"
 
 
+def test_kar_projection_drops_a_leading_byte_order_mark() -> None:
+    """The image and the expected roots come from @knolo/core. The object starts with U+FEFF."""
+    case = json.loads(KAR_BYTE_ORDER_MARK.read_text(encoding="utf-8"))
+    image = base64.b64decode(case["imageBase64"])
+    assert "\ufeffCustomer may cancel.".encode("utf-8") in image
+    sidecar, plan = json.dumps(case["sidecar"]), json.dumps(case["plan"])
+    evaluation = evaluate_kar_v5(image, sidecar, case["proposition"], plan)
+    expected = case["expected"]
+    assert evaluation.status == expected["status"]
+    assert evaluation.knowledge_root == expected["knowledgeRoot"]
+    assert evaluation.kar_root == expected["karRoot"]
+    selected = json.loads(evaluation.json)["selectedEvidence"]
+    assert [item["text"] for item in selected] == [expected["text"]]
+
+
 def test_kite_v1_vectors_replay() -> None:
     parsed = parse_json(KITE_CASES.read_text(encoding="utf-8"))
     assert parsed.get("format") is not None and parsed.get("format").as_str() == "kite-replay-v1"
@@ -195,6 +215,19 @@ def test_kite_public_worlds_match_expected_roots() -> None:
         assert derived.invariance_root == row["invarianceRoot"], case_id
 
 
+def test_kite_sorts_text_like_typescript() -> None:
+    """JavaScript compares UTF-16 units, so an emoji comes before U+FF01."""
+    cases = json.loads(KITE_CASES.read_text(encoding="utf-8"))["cases"]
+    world = next(case["world"] for case in cases if case["id"] == "reordered-rule-lists")
+    world["obligations"][0]["sources"] = ["\uff01.md", "\U0001f600.md"]
+    derived = derive_kite_world(json.dumps(world))
+    assert derived.source_partitions == ["exception.md", "\U0001f600.md", "\uff01.md"]
+    # deriveKiteWorld() in @knolo/core gives this root for the same world.
+    assert derived.invariance_root == (
+        "sha256-cc5b87e30efe23ccab2535759f4a79d3b2e337a3f16dd35242d343ea23e15ec3"
+    )
+
+
 def _base_kite_world() -> dict:
     worlds = json.loads(KITE_PUBLIC_WORLDS.read_text(encoding="utf-8"))
     for case in worlds["cases"]:
@@ -235,6 +268,30 @@ def test_kite_rejects_unsigned_and_invalid_completeness_declarations() -> None:
         derive_kite_world(json.dumps(duplicate_decl))
 
 
+def test_kite_absence_needs_every_completeness_rule_signed() -> None:
+    world = _base_kite_world()
+    signed_rule = world["rules"]["completeness"][0]
+    unmet = next(
+        item for item in world["obligations"] if item["id"] == signed_rule["obligationId"]
+    )
+    assert unmet["id"] in world["rules"]["require"]
+    unmet.update({"met": False, "hitIds": [], "sources": []})
+    derived = derive_kite_world(json.dumps(world))
+    assert (derived.verdict, derived.base_world) == ("REFUTED_IN_SCOPE", "REFUTED")
+
+    # A second collection could still hold the evidence, so the search stays open.
+    second = {"id": "second-register", "collection": "archive", "obligationId": unmet["id"]}
+    world["rules"]["completeness"].append(second)
+    derived = derive_kite_world(json.dumps(world))
+    assert (derived.verdict, derived.base_world) == ("UNDERDETERMINED", "UNDERDETERMINED")
+
+    world["completeness"]["declarations"].append(
+        {"id": second["id"], "collection": second["collection"], "signed": True}
+    )
+    derived = derive_kite_world(json.dumps(world))
+    assert (derived.verdict, derived.base_world) == ("REFUTED_IN_SCOPE", "REFUTED")
+
+
 def test_kite_rejects_invalid_changes_and_nested_formats() -> None:
     base = _base_kite_world()
     obligation_id = base["obligations"][0]["id"]
@@ -268,6 +325,27 @@ def test_kite_rejects_invalid_changes_and_nested_formats() -> None:
     bad_completeness_format["completeness"]["format"] = "knolo-kite-completeness-999"
     with pytest.raises(ValueError, match="completeness format"):
         derive_kite_world(json.dumps(bad_completeness_format))
+
+
+def test_kar_rejects_a_sidecar_that_names_evidence_outside_the_image() -> None:
+    cases = json.loads(KAR_CASES.read_text(encoding="utf-8"))["cases"]
+    case = next(item for item in cases if item["id"] == "support")
+    image, plan = bytes.fromhex(case["imageHex"]), json.dumps(case["plan"])
+    proposition = case["proposition"]
+    honest = evaluate_kar_v5(image, json.dumps(case["sidecar"]), proposition, plan)
+    assert honest.status == "SATISFIED"
+
+    sidecar = copy.deepcopy(case["sidecar"])
+    sidecar["graph"]["bindings"][0]["evidenceId"] = "sha256-" + "f" * 64
+    forged = json.dumps(sidecar)
+    message = "names evidence that is not in this image"
+    for run in (evaluate_kar_v5, create_kar_dossier_v5):
+        with pytest.raises(KarRunError, match=message) as raised:
+            run(image, forged, proposition, plan)
+        assert raised.value.code == "KAR_GRAPH_NOT_BOUND"
+    verdict = verify_kar_v5(image, forged, proposition, plan, honest.json)
+    assert (verdict.ok, verdict.code) == (False, "KAR_GRAPH_NOT_BOUND")
+    assert message in verdict.reason
 
 
 def _strings(value, key: str) -> list[str]:

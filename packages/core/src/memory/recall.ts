@@ -1,8 +1,16 @@
 import { tokenize, normalize } from '../tokenize.js';
+import { PROMISE_THEN } from '../utils/promise_then.js';
 import type { CortexV1 } from './cortex.js';
+import { fieldTerms, questionTerms } from './terms.js';
 import type { MemoryEngramV1 } from './engram.js';
-import { matchesMemoryLabels, validateMemoryLabels } from './label.js';
+import {
+  isUnmatchableFilter,
+  matchesMemoryLabels,
+  readMemoryLabels,
+  validateMemoryLabels,
+} from './label.js';
 import { normalizeMemoryLabel } from './label.js';
+import { hasBuiltInSlot } from '../utils/builtin_slots.js';
 
 export type RecallOptionsV1 = {
   topK?: number;
@@ -57,12 +65,24 @@ export function recall(
   );
   const rawTopK = ownField(opts, 'topK');
 
-  const queryTerms = tokenize(query).map((token) => token.term);
+  const queryTerms = questionTerms(tokenize(query));
   const hasQuery = queryTerms.length > 0;
-  const kindFilters = normalizeKinds(rawKind);
-  const namespaceFilters = normalizeHierarchicalFilters(rawNamespace);
-  const sourceFilters = normalizeSourceFilters(rawSource);
-  const labelFilters = validateMemoryLabels(rawLabels);
+  const kinds = readStringFilterList(rawKind, 'kind');
+  const namespaces = readStringFilterList(rawNamespace, 'namespace');
+  const sources = readStringFilterList(rawSource, 'source');
+  const labels = readMemoryLabels(rawLabels);
+  const kindFilters = normalizeKinds(kinds);
+  const namespaceFilters = normalizeHierarchicalFilters(namespaces);
+  const sourceFilters = normalizeSourceFilters(sources);
+  const labelFilters = validateMemoryLabels(labels);
+  if (
+    isUnmatchableFilter(kinds, kindFilters) ||
+    isUnmatchableFilter(namespaces, namespaceFilters) ||
+    isUnmatchableFilter(sources, sourceFilters) ||
+    isUnmatchableFilter(labels, labelFilters)
+  ) {
+    return [];
+  }
   const hasFilters =
     kindFilters.length > 0 ||
     labelFilters.length > 0 ||
@@ -77,8 +97,8 @@ export function recall(
 
   const memories: MemoryEngramV1[] = [];
   rawMemories.forEach((entry) => {
-    if (isPlainObject(entry)) {
-      memories.push({ ...(entry as unknown as MemoryEngramV1) });
+    if (isMemoryRecord(entry)) {
+      memories.push({ ...entry });
     }
   });
 
@@ -113,7 +133,9 @@ export function recall(
     rawTopK > 0
       ? rawTopK
       : 10;
-  const visibleHits = hasQuery ? hits.filter((hit) => hit.score > 0) : hits;
+  const visibleHits = hasQuery
+    ? hits.filter((hit) => matchesQuery(hit, queryTerms))
+    : hits;
   return visibleHits.slice(0, topK);
 }
 
@@ -185,9 +207,7 @@ function scoreMemory(
 ): MemoryRecallHitV1 {
   const lexicalScore = scoreTokenOverlap(
     queryTerms,
-    tokenize(typeof memory.text === 'string' ? memory.text : '').map(
-      (token) => token.term
-    )
+    fieldTerms(tokenize(typeof memory.text === 'string' ? memory.text : ''))
   );
   const kindScore = scoreKind(memory, queryTerms, filters.kindFilters);
   const labelScore = scoreLabelSignal(memory, queryTerms, filters.labelFilters);
@@ -220,6 +240,20 @@ function scoreMemory(
   };
 }
 
+// A filter gives every memory that passes it a score for that field. So with a
+// filter, a score above 0 does not show that the query matches: score the
+// memory again without the filters.
+function matchesQuery(hit: MemoryRecallHitV1, queryTerms: string[]): boolean {
+  if (hit.lexicalScore > 0) return true;
+  const unfiltered = scoreMemory(hit, queryTerms, {
+    kindFilters: [],
+    labelFilters: [],
+    namespaceFilters: [],
+    sourceFilters: [],
+  });
+  return unfiltered.score > 0;
+}
+
 function scoreKind(
   memory: MemoryEngramV1,
   queryTerms: string[],
@@ -229,10 +263,7 @@ function scoreKind(
   if (kindFilters.length > 0) {
     return kindFilters.includes(kind) ? 1 : 0;
   }
-  return scoreTokenOverlap(
-    queryTerms,
-    tokenize(kind).map((token) => token.term)
-  );
+  return scoreTokenOverlap(queryTerms, fieldTerms(tokenize(kind)));
 }
 
 function scoreLabelSignal(
@@ -251,7 +282,7 @@ function scoreLabelSignal(
   }
   return scoreTokenOverlap(
     queryTerms,
-    tokenize(normalizedLabels.join(' ')).map((token) => token.term)
+    fieldTerms(tokenize(normalizedLabels.join(' ')))
   );
 }
 
@@ -265,7 +296,7 @@ function scoreNamespaceSignal(
   }
   return scoreTokenOverlap(
     queryTerms,
-    tokenize(String(memory.namespace ?? '')).map((token) => token.term)
+    fieldTerms(tokenize(String(memory.namespace ?? '')))
   );
 }
 
@@ -279,13 +310,16 @@ function scoreSourceSignal(
   }
   return scoreTokenOverlap(
     queryTerms,
-    tokenize(String(memory.source ?? '')).map((token) => token.term)
+    fieldTerms(tokenize(String(memory.source ?? '')))
   );
 }
 
-function scoreTokenOverlap(queryTerms: string[], fieldTerms: string[]): number {
+function scoreTokenOverlap(
+  queryTerms: string[],
+  storedTerms: string[]
+): number {
   const q = new Set(queryTerms.filter(Boolean));
-  const f = new Set(fieldTerms.filter(Boolean));
+  const f = new Set(storedTerms.filter(Boolean));
   if (q.size === 0 || f.size === 0) return 0;
   let matched = 0;
   for (const term of q) {
@@ -378,72 +412,12 @@ const OBJ_GET_PROTOTYPE_OF = Object.getPrototypeOf;
 const OBJ_HAS_OWN_PROPERTY = Object.prototype.hasOwnProperty;
 const OBJ_TO_STRING = Object.prototype.toString;
 const REFLECT_APPLY = Reflect.apply;
-const DATE_GET_TIME = Date.prototype.getTime;
-const MAP_HAS = Map.prototype.has;
-const SET_HAS = Set.prototype.has;
-const WEAK_MAP_HAS = WeakMap.prototype.has;
-const WEAK_SET_HAS = WeakSet.prototype.has;
-const STRING_VALUE_OF = String.prototype.valueOf;
-const NUMBER_VALUE_OF = Number.prototype.valueOf;
-const BOOLEAN_VALUE_OF = Boolean.prototype.valueOf;
-const SYMBOL_VALUE_OF = Symbol.prototype.valueOf;
-const BIGINT_VALUE_OF = BigInt.prototype.valueOf;
-const REGEXP_SOURCE = Object.getOwnPropertyDescriptor(
-  RegExp.prototype,
-  'source'
-)?.get;
-const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
-  ArrayBuffer.prototype,
-  'byteLength'
-)?.get;
-const SHARED_ARRAY_BUFFER_BYTE_LENGTH =
-  typeof SharedArrayBuffer === 'function'
-    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')
-        ?.get
-    : undefined;
 const ERROR_IS_ERROR = (Error as { isError?: (value: unknown) => boolean })
   .isError;
-const WEAK_PROBE: object = {};
-
-const BUILTIN_BRAND_CALLS: ReadonlyArray<
-  readonly [Function, readonly unknown[]]
-> = [
-  [DATE_GET_TIME, []],
-  [MAP_HAS, [undefined]],
-  [SET_HAS, [undefined]],
-  [WEAK_MAP_HAS, [WEAK_PROBE]],
-  [WEAK_SET_HAS, [WEAK_PROBE]],
-  [STRING_VALUE_OF, []],
-  [NUMBER_VALUE_OF, []],
-  [BOOLEAN_VALUE_OF, []],
-  [SYMBOL_VALUE_OF, []],
-  [BIGINT_VALUE_OF, []],
-];
 
 function hasBuiltinBrand(value: object): boolean {
   if (ERROR_IS_ERROR?.(value) || value instanceof Error) return true;
-  for (const [fn, args] of BUILTIN_BRAND_CALLS) {
-    try {
-      REFLECT_APPLY(fn, value, args);
-      return true;
-    } catch {
-      // not this built-in slot
-    }
-  }
-  for (const getter of [
-    REGEXP_SOURCE,
-    ARRAY_BUFFER_BYTE_LENGTH,
-    SHARED_ARRAY_BUFFER_BYTE_LENGTH,
-  ]) {
-    if (!getter) continue;
-    try {
-      REFLECT_APPLY(getter, value, []);
-      return true;
-    } catch {
-      // not this built-in slot
-    }
-  }
-  return false;
+  return hasBuiltInSlot(value);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -457,6 +431,54 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
       return false;
     }
     return !hasBuiltinBrand(value);
+  } catch {
+    return false;
+  }
+}
+
+const WEAK_REF_DEREF =
+  typeof WeakRef === 'function' ? WeakRef.prototype.deref : undefined;
+const FINALIZATION_REGISTRY_UNREGISTER =
+  typeof FinalizationRegistry === 'function'
+    ? FinalizationRegistry.prototype.unregister
+    : undefined;
+
+const NOOP = (): void => {};
+
+/** These three stay hidden from hasBuiltinBrand() behind another prototype. */
+function hasHiddenBrand(value: object): boolean {
+  for (const method of [
+    PROMISE_THEN,
+    WEAK_REF_DEREF,
+    FINALIZATION_REGISTRY_UNREGISTER,
+  ]) {
+    if (!method) continue;
+    try {
+      REFLECT_APPLY(method, value, [NOOP, NOOP]);
+      return true;
+    } catch {
+      // not this built-in slot
+    }
+  }
+  return false;
+}
+
+/**
+ * A stored memory may be a class instance, such as an ORM row, or an object
+ * from another realm. Its own fields are the record, as in
+ * consolidateMemories(). Only primitives, arrays and built-ins are skipped.
+ */
+function isMemoryRecord(value: unknown): value is MemoryEngramV1 {
+  if (!value || typeof value !== 'object') return false;
+  try {
+    return (
+      !Array.isArray(value) &&
+      !ArrayBuffer.isView(value) &&
+      !(Symbol.toStringTag in value) &&
+      REFLECT_APPLY(OBJ_TO_STRING, value, []) === '[object Object]' &&
+      !hasBuiltinBrand(value) &&
+      !hasHiddenBrand(value)
+    );
   } catch {
     return false;
   }

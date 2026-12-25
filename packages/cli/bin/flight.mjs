@@ -6,7 +6,7 @@
  * SATISFIED is not a statement that a flight was safe or compliant.
  */
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadCoreModule } from './load-core.mjs';
@@ -18,6 +18,17 @@ export const FLIGHT_EVENTS_FORMAT = 'flight-events-1';
 export const MAX_FLIGHT_EVENTS = 10_000;
 export const MAX_FLIGHT_EVENT_BYTES = 2 * 1024 * 1024;
 export const FLIGHT_ACTOR = 'knolo-flight';
+// A server serves a chunk only when the policy committed in the image allows
+// it. Without a policy the image commits a default deny.
+const READER = 'flight:reader';
+const POLICY = {
+  version: 1,
+  default: 'deny',
+  rules: [
+    { effect: 'allow', action: 'query', principal: READER, kind: 'chunk' },
+    { effect: 'allow', action: 'read', principal: READER, kind: 'chunk' },
+  ],
+};
 
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const PHRASE = /^[a-z0-9][a-z0-9 -]{0,160}$/;
@@ -43,6 +54,7 @@ const USAGE = `Usage: knolo flight <ingest|verify-log> [options]
   knolo flight verify-log --image <image.knolo> --log <file> [--json]
 
 ingest packs a flight-events-1 document into a V5 Knowledge Image.
+The image policy allows query and read of the events for principal ${READER}.
 It hashes --log and writes nothing when the hash or byte length differs.
 verify-log hashes --log again and compares it with the flight-log object.
 It writes nothing. A missing flight-log object fails closed.
@@ -99,6 +111,7 @@ export async function runFlightCli(argv) {
     throw new Error('FLIGHT_LOG_MISMATCH: log bytes do not match events.log.sha256 or events.log.byteLength.');
   }
   const image = await flightImageFromDocument(document);
+  mkdirSync(path.dirname(resolvedOut), { recursive: true });
   try {
     writeFileSync(resolvedOut, image.bytes, { flag: 'wx' });
   } catch (error) {
@@ -288,7 +301,7 @@ export async function flightImageFromDocument(document) {
       },
     })),
   ];
-  return api.createKnowledgeImageV5({ actor: FLIGHT_ACTOR, sequence: 1, objects });
+  return api.createKnowledgeImageV5({ actor: FLIGHT_ACTOR, sequence: 1, policy: POLICY, objects });
 }
 
 export function hashFile(file) {

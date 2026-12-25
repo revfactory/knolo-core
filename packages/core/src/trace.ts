@@ -1,6 +1,6 @@
 import type { ToolCallV1, ToolResultV1 } from './tools.js';
 import type { RouteDecisionV1 } from './router.js';
-import { PROMISE_THEN } from './utils/promise_then.js';
+import { hasBuiltInSlot } from './utils/builtin_slots.js';
 
 export type TraceEventV1 =
   | {
@@ -55,95 +55,25 @@ const VALID_TRACE_EVENT_TYPES = new Set<TraceEventV1['type']>([
 const ISO_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
-const MAX_TRACE_PAYLOAD_DEPTH = 32;
+// Tool results can be deep, such as reply threads and syntax trees. The limit
+// only keeps the recursive copy below from overflowing the call stack.
+const MAX_TRACE_PAYLOAD_DEPTH = 1_024;
 
-const EXOTIC_HAS_OWN = Object.prototype.hasOwnProperty;
-const EXOTIC_TO_STRING = Object.prototype.toString;
-const EXOTIC_REFLECT_APPLY = Reflect.apply;
-const EXOTIC_NOOP = (): void => {};
-const EXOTIC_WEAK_PROBE: object = {};
-const EXOTIC_ERROR_IS_ERROR = (
-  Error as { isError?: (value: unknown) => boolean }
-).isError;
-const EXOTIC_BRAND_CALLS: Array<[Function, unknown[]]> = [
-  [Date.prototype.getTime, []],
-  [WeakMap.prototype.has, [EXOTIC_WEAK_PROBE]],
-  [WeakSet.prototype.has, [EXOTIC_WEAK_PROBE]],
-  [PROMISE_THEN, [EXOTIC_NOOP, EXOTIC_NOOP]],
-  [String.prototype.valueOf, []],
-  [Number.prototype.valueOf, []],
-  [Boolean.prototype.valueOf, []],
-  [Symbol.prototype.valueOf, []],
-  ...(typeof BigInt === 'function'
-    ? ([[BigInt.prototype.valueOf, []]] as Array<[Function, unknown[]]>)
-    : []),
-  ...(typeof WeakRef === 'function'
-    ? ([[WeakRef.prototype.deref, []]] as Array<[Function, unknown[]]>)
-    : []),
-  ...(typeof FinalizationRegistry === 'function'
-    ? ([
-        [FinalizationRegistry.prototype.unregister, [EXOTIC_WEAK_PROBE]],
-      ] as Array<[Function, unknown[]]>)
-    : []),
-];
-const EXOTIC_BRAND_GETTERS: Array<(() => unknown) | undefined> = [
-  Object.getOwnPropertyDescriptor(Map.prototype, 'size')?.get,
-  Object.getOwnPropertyDescriptor(Set.prototype, 'size')?.get,
-  Object.getOwnPropertyDescriptor(RegExp.prototype, 'source')?.get,
-  Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get,
-  typeof SharedArrayBuffer === 'function'
-    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')
-        ?.get
-    : undefined,
-  Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength')?.get,
-];
-const EXOTIC_TYPED_ARRAY_TAG = Object.getOwnPropertyDescriptor(
-  Object.getPrototypeOf(Uint8Array.prototype),
-  Symbol.toStringTag
-)?.get;
+const HAS_OWN = Object.prototype.hasOwnProperty;
+const OBJ_TO_STRING = Object.prototype.toString;
+const REFLECT_APPLY = Reflect.apply;
+const ERROR_IS_ERROR = (Error as { isError?: (value: unknown) => boolean })
+  .isError;
 
-function hasIntrinsicExoticBrand(value: object): boolean {
-  if (ArrayBuffer.isView(value)) return true;
-  if (EXOTIC_ERROR_IS_ERROR?.(value) || value instanceof Error) return true;
-  try {
-    if (EXOTIC_HAS_OWN.call(value, Symbol.toStringTag)) return true;
-    if (
-      EXOTIC_REFLECT_APPLY(EXOTIC_TO_STRING, value, []) !== '[object Object]'
-    ) {
-      return true;
-    }
-  } catch {
-    return true;
-  }
-  for (const [fn, args] of EXOTIC_BRAND_CALLS) {
-    try {
-      EXOTIC_REFLECT_APPLY(fn, value, args);
-      return true;
-    } catch {
-      /* not this built-in slot */
-    }
-  }
-  for (const getter of EXOTIC_BRAND_GETTERS) {
-    if (!getter) continue;
-    try {
-      EXOTIC_REFLECT_APPLY(getter, value, []);
-      return true;
-    } catch {
-      /* not this built-in slot */
-    }
-  }
-  if (EXOTIC_TYPED_ARRAY_TAG) {
-    try {
-      if (
-        EXOTIC_REFLECT_APPLY(EXOTIC_TYPED_ARRAY_TAG, value, []) !== undefined
-      ) {
-        return true;
-      }
-    } catch {
-      /* not a TypedArray */
-    }
-  }
-  return false;
+function hasBuiltinBrand(value: object): boolean {
+  // hasBuiltInSlot does not cover errors, and a tag can hide one.
+  return (
+    ERROR_IS_ERROR?.(value) ||
+    value instanceof Error ||
+    REFLECT_APPLY(HAS_OWN, value, [Symbol.toStringTag]) ||
+    REFLECT_APPLY(OBJ_TO_STRING, value, []) !== '[object Object]' ||
+    hasBuiltInSlot(value)
+  );
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -152,7 +82,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
     if (Array.isArray(value)) return false;
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return false;
-    return !hasIntrinsicExoticBrand(value);
+    return !hasBuiltinBrand(value);
   } catch {
     return false;
   }
@@ -179,6 +109,7 @@ function snapshotNestedValue(
   value: unknown,
   label: string,
   seen: Set<object>,
+  copies: Map<object, { copy: unknown; depth: number }>,
   depth: number
 ): unknown {
   if (depth > MAX_TRACE_PAYLOAD_DEPTH) {
@@ -202,6 +133,11 @@ function snapshotNestedValue(
       `Trace event ${label} must not contain circular references.`
     );
   }
+  // Copy a shared part once: 40 levels that each hold the next one twice would
+  // otherwise need 2^40 copies. Deeper down it is copied again, so that the
+  // depth limit still counts every level.
+  const shared = copies.get(value);
+  if (shared && shared.depth >= depth) return shared.copy;
   let isArr: boolean;
   try {
     isArr = Array.isArray(value);
@@ -234,8 +170,9 @@ function snapshotNestedValue(
             `Trace event ${label} array mutated during snapshot.`
           );
         }
-        out.push(snapshotNestedValue(item, label, seen, depth + 1));
+        out.push(snapshotNestedValue(item, label, seen, copies, depth + 1));
       }
+      copies.set(arr, { copy: out, depth });
       return out;
     } finally {
       seen.delete(arr);
@@ -254,9 +191,10 @@ function snapshotNestedValue(
       defineOwnData(
         out,
         key,
-        snapshotNestedValue(value[key], label, seen, depth + 1)
+        snapshotNestedValue(value[key], label, seen, copies, depth + 1)
       );
     }
+    copies.set(value, { copy: out, depth });
     return out;
   } finally {
     seen.delete(value);
@@ -270,10 +208,13 @@ function snapshotPlainPayload(
   if (!isPlainObject(value)) {
     throw new Error(`Trace event ${label} must be a plain object.`);
   }
-  return snapshotNestedValue(value, label, new Set(), 0) as Record<
-    string,
-    unknown
-  >;
+  return snapshotNestedValue(
+    value,
+    label,
+    new Set(),
+    new Map(),
+    0
+  ) as Record<string, unknown>;
 }
 
 function formatValue(value: unknown): string {

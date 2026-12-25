@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
@@ -82,6 +83,14 @@ pub struct Hit {
 }
 
 pub fn mount_pack_from_bytes(bytes: &[u8]) -> Result<Pack, KnoloError> {
+    // This reader covers v1-v3. A newer container would otherwise look like a truncated legacy pack.
+    if bytes.starts_with(b"KNLOV4\0\0") {
+        return Err(KnoloError::InvalidPack("V4 packs are not supported by this reader; build with `format: 3`, or migrate with migrate_v4_to_v5 and use mount_knowledge_image".into()));
+    }
+    if bytes.starts_with(KNOWLEDGE_IMAGE_V5_MAGIC) {
+        return Err(KnoloError::InvalidPack("this is a V5 Knowledge Image, not a legacy pack; use mount_knowledge_image".into()));
+    }
+
     let mut cursor = 0usize;
 
     let meta_len = read_u32(bytes, &mut cursor)? as usize;
@@ -115,6 +124,17 @@ pub fn mount_pack_from_bytes(bytes: &[u8]) -> Result<Pack, KnoloError> {
     })
 }
 
+/// Tell whether block ids and positions are stored as they are, not plus one.
+/// Versions before 3.2.4 stored positions as they are, and versions before
+/// 0.3.0 also stored block ids as they are. Term 1 is the first word of the
+/// first block that has words, so its first position is 0: stored as 1 today
+/// and as 0 by the old versions.
+fn postings_form(postings: &[u32], uses_offset_block_ids: bool) -> (bool, bool) {
+    let first = postings.iter().position(|value| *value != 0).unwrap_or(0);
+    let raw_block_ids = !uses_offset_block_ids || postings.get(first + 1) == Some(&0);
+    (raw_block_ids, postings.get(first + 2) == Some(&0))
+}
+
 pub fn query(pack: &Pack, q: &str, opts: QueryOptions) -> Vec<Hit> {
     if q.trim().is_empty() {
         return vec![];
@@ -138,6 +158,7 @@ pub fn query(pack: &Pack, q: &str, opts: QueryOptions) -> Vec<Hit> {
     let mut candidates: HashMap<usize, HashMap<u32, f64>> = HashMap::new();
     let mut dfs: HashMap<u32, usize> = HashMap::new();
     let uses_offset_block_ids = pack.meta.version >= 3;
+    let (raw_block_ids, raw_positions) = postings_form(&pack.postings, uses_offset_block_ids);
 
     let mut i = 0usize;
     while i < pack.postings.len() {
@@ -153,18 +174,19 @@ pub fn query(pack: &Pack, q: &str, opts: QueryOptions) -> Vec<Hit> {
         let mut encoded_bid = pack.postings[i];
         i += 1;
 
-        while encoded_bid != 0 && i < pack.postings.len() {
-            let bid = if uses_offset_block_ids {
-                encoded_bid.saturating_sub(1) as usize
-            } else {
+        // Ids and positions only go up, so a stored 0 value comes first.
+        while (encoded_bid != 0 || (raw_block_ids && term_df == 0)) && i < pack.postings.len() {
+            let bid = if raw_block_ids {
                 encoded_bid as usize
+            } else {
+                encoded_bid.saturating_sub(1) as usize
             };
 
             let mut tf = 0usize;
             while i < pack.postings.len() {
                 let pos = pack.postings[i];
                 i += 1;
-                if pos == 0 {
+                if pos == 0 && !(raw_positions && tf == 0) {
                     break;
                 }
                 tf += 1;
@@ -437,12 +459,15 @@ fn normalize(s: &str) -> String {
     s.to_lowercase().trim().to_string()
 }
 
+/// Split like the @knolo/core indexer, or a term cannot match the pack lexicon:
+/// a hyphen stays inside its term, and every letter is lowercased. Accents are
+/// not folded, because that needs Unicode decomposition tables.
 fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            cur.push(ch.to_ascii_lowercase());
+    for ch in text.to_lowercase().chars() {
+        if ch.is_alphanumeric() || ch == '-' {
+            cur.push(ch);
         } else if !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
         }
@@ -484,8 +509,34 @@ fn compact(s: &str) -> String {
     out
 }
 
+/// Decode the escapes of one JSON string body. Work in UTF-16 units, so a
+/// surrogate pair joins and a lone surrogate becomes U+FFFD, as TextEncoder does.
 fn unescape(s: &str) -> String {
-    s.replace("\\\"", "\"")
+    let mut units = Vec::with_capacity(s.len());
+    let mut buffer = [0u16; 2];
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        let decoded = if ch != '\\' {
+            ch
+        } else {
+            match chars.next() {
+                Some('b') => '\u{0008}',
+                Some('f') => '\u{000c}',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    units.push(u16::from_str_radix(&hex, 16).unwrap_or(0xFFFD));
+                    continue;
+                }
+                Some(other) => other,
+                None => ch,
+            }
+        };
+        units.extend_from_slice(decoded.encode_utf16(&mut buffer));
+    }
+    String::from_utf16_lossy(&units)
 }
 
 fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, KnoloError> {
@@ -1059,10 +1110,25 @@ pub struct KnowledgeQueryFilterV1 {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct KnowledgeQueryJoinV1 {
+    pub kind: Option<String>,
+    pub left_field: String,
+    pub right_field: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnowledgeQueryOrderV1 {
+    pub field: String,
+    pub descending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct KnowledgeQueryPlanV1 {
     pub kind: Option<String>,
+    pub joins: Vec<KnowledgeQueryJoinV1>,
     pub filters: Vec<KnowledgeQueryFilterV1>,
     pub search: Option<String>,
+    pub order_by: Option<KnowledgeQueryOrderV1>,
     pub limit: usize,
 }
 
@@ -1070,6 +1136,8 @@ pub struct KnowledgeQueryPlanV1 {
 pub struct KnowledgeQueryHitV1 {
     pub object_id: String,
     pub kind: String,
+    /// The objects that the `JOIN` clauses found for this hit. Empty without a `JOIN`.
+    pub joined_object_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1483,7 +1551,9 @@ where
 }
 
 fn authorize_policy_hit(hit: &KnowledgeQueryHitV1, policy: &KnowledgePolicyV1, principal: &str, action: &str) -> bool {
-    let matches = policy.rules.iter().filter(|rule| rule.action == action && rule.principal.as_deref().is_none_or(|value| value == principal) && rule.kind.as_deref().is_none_or(|value| value.to_lowercase() == hit.kind)).collect::<Vec<_>>();
+    // The policy root folds the case of a rule kind, so fold the stored kind too.
+    let kind = hit.kind.to_lowercase();
+    let matches = policy.rules.iter().filter(|rule| rule.action == action && rule.principal.as_deref().is_none_or(|value| value == principal) && rule.kind.as_deref().is_none_or(|value| value.to_lowercase() == kind)).collect::<Vec<_>>();
     if matches.iter().any(|rule| rule.effect == "deny") { return false; }
     if matches.iter().any(|rule| rule.effect == "allow") { return true; }
     policy.default == "allow"
@@ -1498,6 +1568,7 @@ fn policy_rule_value(rule: &KnowledgePolicyRuleV1) -> CborValue {
 
 fn policy_rule_key(rule: &KnowledgePolicyRuleV1) -> String { format!("{}\0{}\0{}\0{}", rule.effect, rule.action, rule.principal.as_deref().unwrap_or(""), rule.kind.as_deref().unwrap_or("").to_lowercase()) }
 
+/// Parses the EQL of KIP-0007 with the `JOIN` and `ORDER BY` clauses of KIP-0018.
 pub fn parse_knowledge_query_v5(expression: &str) -> Result<KnowledgeQueryPlanV1, KnoloError> {
     let tokens = lex_knowledge_query(expression)?;
     let mut cursor = 0usize;
@@ -1505,6 +1576,23 @@ pub fn parse_knowledge_query_v5(expression: &str) -> Result<KnowledgeQueryPlanV1
     let kind_token = query_word(&tokens, &mut cursor, "FROM requires an object kind or *")?;
     let kind = if kind_token == "*" { None } else { Some(normalize_query_text(&kind_token)) };
     if kind.as_deref() == Some("") { return Err(KnoloError::InvalidPack("empty V5 EQL object kind".into())); }
+
+    let mut joins = Vec::new();
+    while query_is_word(tokens.get(cursor), "JOIN") {
+        cursor += 1;
+        let kind_token = query_word(&tokens, &mut cursor, "V5 EQL JOIN requires an object kind or *")?;
+        let kind = if kind_token == "*" { None } else { Some(normalize_query_text(&kind_token)) };
+        if !query_is_word(tokens.get(cursor), "ON") { return Err(KnoloError::InvalidPack("V5 EQL JOIN requires ON".into())); }
+        cursor += 1;
+        let left_field = normalize_query_field(&query_word(&tokens, &mut cursor, "V5 EQL JOIN requires a field")?)?;
+        if !matches!(tokens.get(cursor), Some(QueryToken::Equals)) {
+            return Err(KnoloError::InvalidPack("V5 EQL JOIN only supports =".into()));
+        }
+        cursor += 1;
+        let right_field = normalize_query_field(&query_word(&tokens, &mut cursor, "V5 EQL JOIN requires a field")?)?;
+        joins.push(KnowledgeQueryJoinV1 { kind, left_field, right_field });
+        if joins.len() > 4 { return Err(KnoloError::InvalidPack("V5 EQL JOIN is limited to 4 clauses".into())); }
+    }
 
     let mut filters = Vec::new();
     if query_is_word(tokens.get(cursor), "WHERE") {
@@ -1539,6 +1627,17 @@ pub fn parse_knowledge_query_v5(expression: &str) -> Result<KnowledgeQueryPlanV1
         search = Some(value);
     }
 
+    let mut order_by = None;
+    if query_is_word(tokens.get(cursor), "ORDER") {
+        cursor += 1;
+        if !query_is_word(tokens.get(cursor), "BY") { return Err(KnoloError::InvalidPack("V5 EQL ORDER requires BY".into())); }
+        cursor += 1;
+        let field = normalize_query_field(&query_word(&tokens, &mut cursor, "V5 EQL ORDER BY requires a field")?)?;
+        let descending = query_is_word(tokens.get(cursor), "DESC");
+        if descending || query_is_word(tokens.get(cursor), "ASC") { cursor += 1; }
+        order_by = Some(KnowledgeQueryOrderV1 { field, descending });
+    }
+
     let mut limit = 100usize;
     if query_is_word(tokens.get(cursor), "LIMIT") {
         cursor += 1;
@@ -1549,7 +1648,7 @@ pub fn parse_knowledge_query_v5(expression: &str) -> Result<KnowledgeQueryPlanV1
     if cursor != tokens.len() { return Err(KnoloError::InvalidPack("unexpected V5 EQL token".into())); }
 
     filters.sort_by(|left, right| left.field.cmp(&right.field).then_with(|| query_scalar_key(&left.value).cmp(&query_scalar_key(&right.value))));
-    Ok(KnowledgeQueryPlanV1 { kind, filters, search, limit })
+    Ok(KnowledgeQueryPlanV1 { kind, joins, filters, search, order_by, limit })
 }
 
 pub fn query_knowledge_image_v5(image: &KnowledgeImage, expression: &str) -> Result<KnowledgeQueryResultV1, KnoloError> {
@@ -1559,21 +1658,86 @@ pub fn query_knowledge_image_v5(image: &KnowledgeImage, expression: &str) -> Res
 
 fn query_knowledge_plan_v5(image: &KnowledgeImage, plan: &KnowledgeQueryPlanV1) -> Result<KnowledgeQueryResultV1, KnoloError> {
     let plan_root = digest_domain("query-plan", &encode_cbor(&query_plan_value(plan)));
-    let mut objects = image.objects.iter().filter(|object| query_matches_object(object, plan)).collect::<Vec<_>>();
-    objects.sort_by(|left, right| left.id.cmp(&right.id));
-    let hits = objects.into_iter().take(plan.limit).map(|object| KnowledgeQueryHitV1 { object_id: object.id.clone(), kind: object.kind.clone() }).collect::<Vec<_>>();
+    let mut matches = image.objects.iter()
+        .filter(|object| query_matches_object(object, plan))
+        .filter_map(|object| Some((object, query_joined_object_ids(image, object, &plan.joins)?)))
+        .collect::<Vec<_>>();
+    matches.sort_by(|(left, _), (right, _)| query_compare_objects(left, right, plan.order_by.as_ref()));
+    let hits = matches.into_iter().take(plan.limit).map(|(object, joined_object_ids)| KnowledgeQueryHitV1 { object_id: object.id.clone(), kind: object.kind.clone(), joined_object_ids }).collect::<Vec<_>>();
     let object_ids = CborValue::Array(hits.iter().map(|hit| CborValue::Text(hit.object_id.clone())).collect());
-    let result_value = CborValue::Map(vec![
+    let mut result_entries = vec![
         ("objectIds".into(), object_ids),
         ("planRoot".into(), CborValue::Text(plan_root.clone())),
         ("stateRoot".into(), CborValue::Text(image.state_root.clone())),
-    ]);
-    let result_root = digest_domain("query-result", &encode_cbor(&result_value));
+    ];
+    if !plan.joins.is_empty() {
+        let joined = hits.iter().map(|hit| CborValue::Array(hit.joined_object_ids.iter().cloned().map(CborValue::Text).collect())).collect();
+        result_entries.push(("joinedObjectIds".into(), CborValue::Array(joined)));
+    }
+    let result_root = digest_domain("query-result", &encode_cbor(&CborValue::Map(result_entries)));
     Ok(KnowledgeQueryResultV1 { state_root: image.state_root.clone(), plan_root, hits, result_root })
 }
 
+/// The objects that a hit is joined with, or `None` when a clause finds nothing and the hit is dropped.
+fn query_joined_object_ids(image: &KnowledgeImage, object: &KnowledgeObjectV1, joins: &[KnowledgeQueryJoinV1]) -> Option<Vec<String>> {
+    let mut joined = BTreeSet::new();
+    for join in joins {
+        let value = match query_scalar_field(object, &join.left_field)? {
+            CborValue::Text(text) => CborValue::Text(normalize_query_text(&text)),
+            value => value,
+        };
+        // A clause selects objects the way `FROM <kind> WHERE <right field> = <value>` does.
+        let clause = KnowledgeQueryPlanV1 {
+            kind: join.kind.clone(),
+            joins: Vec::new(),
+            filters: vec![KnowledgeQueryFilterV1 { field: join.right_field.clone(), value }],
+            search: None,
+            order_by: None,
+            limit: image.objects.len(),
+        };
+        let mut matches = image.objects.iter().filter(|candidate| query_matches_object(candidate, &clause)).peekable();
+        matches.peek()?;
+        joined.extend(matches.map(|candidate| candidate.id.clone()));
+    }
+    Some(joined.into_iter().collect())
+}
+
+/// KIP-0018 order: by value, objects without a scalar value last in both directions, then by object id.
+fn query_compare_objects(left: &KnowledgeObjectV1, right: &KnowledgeObjectV1, order: Option<&KnowledgeQueryOrderV1>) -> Ordering {
+    let by_value = order.map_or(Ordering::Equal, |order| {
+        match (query_scalar_field(left, &order.field), query_scalar_field(right, &order.field)) {
+            (Some(left), Some(right)) if order.descending => query_compare_scalars(&right, &left),
+            (Some(left), Some(right)) => query_compare_scalars(&left, &right),
+            (left, right) => right.is_some().cmp(&left.is_some()),
+        }
+    });
+    by_value.then_with(|| left.id.cmp(&right.id))
+}
+
+fn query_compare_scalars(left: &CborValue, right: &CborValue) -> Ordering {
+    match (left, right) {
+        (CborValue::Text(left), CborValue::Text(right)) => normalize_query_text(left).cmp(&normalize_query_text(right)),
+        (CborValue::UInt(left), CborValue::UInt(right)) => left.cmp(right),
+        (CborValue::NInt(left), CborValue::NInt(right)) => left.cmp(right),
+        (CborValue::NInt(_), CborValue::UInt(_)) => Ordering::Less,
+        (CborValue::UInt(_), CborValue::NInt(_)) => Ordering::Greater,
+        (CborValue::Bool(left), CborValue::Bool(right)) => left.cmp(right),
+        _ => query_type_rank(left).cmp(&query_type_rank(right)),
+    }
+}
+
+/// Values of different types sort as integers, booleans, null, then text (KIP-0018).
+fn query_type_rank(value: &CborValue) -> u8 {
+    match value {
+        CborValue::UInt(_) | CborValue::NInt(_) => 0,
+        CborValue::Bool(_) => 1,
+        CborValue::Null => 2,
+        _ => 3,
+    }
+}
+
 fn query_plan_value(plan: &KnowledgeQueryPlanV1) -> CborValue {
-    CborValue::Map(vec![
+    let mut entries = vec![
         ("filters".into(), CborValue::Array(plan.filters.iter().map(|filter| CborValue::Map(vec![
             ("field".into(), CborValue::Text(filter.field.clone())),
             ("op".into(), CborValue::Text("=".into())),
@@ -1584,20 +1748,43 @@ fn query_plan_value(plan: &KnowledgeQueryPlanV1) -> CborValue {
         ("search".into(), plan.search.clone().map(CborValue::Text).unwrap_or(CborValue::Null)),
         ("source".into(), CborValue::Text("knowledge-image-v5".into())),
         ("version".into(), CborValue::UInt(1)),
-    ])
+    ];
+    // Plans without these clauses keep the root that they had before KIP-0018.
+    if !plan.joins.is_empty() {
+        entries.push(("joins".into(), CborValue::Array(plan.joins.iter().map(|join| CborValue::Map(vec![
+            ("kind".into(), join.kind.clone().map(CborValue::Text).unwrap_or(CborValue::Null)),
+            ("leftField".into(), CborValue::Text(join.left_field.clone())),
+            ("rightField".into(), CborValue::Text(join.right_field.clone())),
+        ])).collect())));
+    }
+    if let Some(order) = &plan.order_by {
+        entries.push(("orderBy".into(), CborValue::Map(vec![
+            ("direction".into(), CborValue::Text(if order.descending { "desc" } else { "asc" }.into())),
+            ("field".into(), CborValue::Text(order.field.clone())),
+        ])));
+    }
+    CborValue::Map(entries)
 }
 
 fn query_matches_object(object: &KnowledgeObjectV1, plan: &KnowledgeQueryPlanV1) -> bool {
-    if plan.kind.as_deref().is_some_and(|kind| kind != object.kind) { return false; }
+    // The parser lowercases a kind, so the stored kind cannot be compared as is.
+    if plan.kind.as_deref().is_some_and(|kind| kind != object.kind && kind.to_lowercase() != object.kind.to_lowercase()) { return false; }
     for filter in &plan.filters {
-        let actual = if filter.field == "id" { Some(CborValue::Text(object.id.clone())) } else if filter.field == "kind" { Some(CborValue::Text(object.kind.clone())) } else { object.meta_map_value(&filter.field[5..]).cloned() };
-        if !query_scalars_equal(actual.as_ref(), Some(&filter.value)) { return false; }
+        if !query_scalars_equal(query_scalar_field(object, &filter.field).as_ref(), Some(&filter.value)) { return false; }
     }
     if let Some(search) = &plan.search {
         let text = normalize_query_text(&String::from_utf8_lossy(&object.bytes));
         if !search.split(' ').all(|term| text.contains(term)) { return false; }
     }
     true
+}
+
+fn query_scalar_field(object: &KnowledgeObjectV1, field: &str) -> Option<CborValue> {
+    match field {
+        "id" => Some(CborValue::Text(object.id.clone())),
+        "kind" => Some(CborValue::Text(object.kind.clone())),
+        _ => object.meta_map_value(&field[5..]).filter(|value| !matches!(value, CborValue::Bytes(_) | CborValue::Array(_) | CborValue::Map(_))).cloned(),
+    }
 }
 
 trait KnowledgeObjectMeta {

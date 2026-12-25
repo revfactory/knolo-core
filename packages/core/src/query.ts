@@ -14,11 +14,13 @@ import { rankBM25L } from "./rank.js";
 import type { Pack } from "./pack.js";
 import { minCoverSpan, proximityMultiplier } from "./quality/proximity.js";
 import { diversifyAndDedupe } from "./quality/diversify.js";
+import { ngramSet } from "./quality/similarity.js";
 import { decodeScaleF16, quantizeEmbeddingInt8L2Norm } from "./semantic.js";
 import { expandQueryWithGraph } from "./graph/query_expand.js";
 import type { RetrievalEvidence, SemanticSidecar } from "./semantic/types.js";
 import { rerankCandidates } from "./semantic/rerank.js";
 import { parseSidecar } from "./semantic/sidecar.js";
+import { chunkFieldedText, matchFieldedTerms, termPositions } from "./fielded_terms.js";
 import { createRetrievalPlan, type RetrievalPlan } from './retrieval_plan.js';
 import {
   createLegacyLexicalPostingsReader,
@@ -88,7 +90,31 @@ function normalizeRequiredPhrases(q: string, opts: QueryOptions): string[][] {
   return [...quoted, ...extra].filter((arr) => arr.length > 0);
 }
 
+// Without this check, a pack that is not mounted yet fails deep inside the
+// ranking with "Cannot read properties of undefined (reading 'get')".
+function requireMountedPack(pack: unknown): asserts pack is Pack {
+  let mounted = false;
+  let isPromise = false;
+  try {
+    const value = pack as
+      | (Partial<Pack> & { then?: unknown })
+      | null
+      | undefined;
+    mounted = typeof value?.lexicon?.get === 'function';
+    isPromise = !mounted && typeof value?.then === 'function';
+  } catch {
+    // An object that cannot be read is not a mounted pack.
+  }
+  if (mounted) return;
+  throw new TypeError(
+    isPromise
+      ? 'query(...): the pack is a Promise. Use "await mountPack(...)" before you query it.'
+      : 'query(...): the first argument must be a pack from mountPack().'
+  );
+}
+
 export function queryWithPlan(pack: Pack, q: string, opts: QueryOptions = {}): QueryWithPlanResult {
+  requireMountedPack(pack);
   validateQueryOptions(opts);
   const namespace = normalizeNamespaceFilter(opts.namespace);
   const source = normalizeSourceFilter(opts.source);
@@ -549,7 +575,11 @@ function harvestTermPostings(
   }
 }
 
+/** The same as the default weight of a term that `queryExpansion` adds. */
+const GRAPH_TERM_WEIGHT = 0.35;
+
 export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
+  requireMountedPack(pack);
   validateQueryOptions(opts);
   const topK = opts.topK ?? 10;
   const planHash = (opts as QueryOptions & { __planHash?: string }).__planHash;
@@ -576,18 +606,11 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
     provider: opts.semantic?.provider,
     minSemanticScore: opts.semantic?.minSemanticScore,
     force: opts.semantic?.force ?? false,
+    replay: (opts as ReplayOptions).__replay === true,
   };
 
-  const graphQuery =
-    opts.graph?.expand === true
-      ? expandQueryWithGraph(pack, q, {
-          maxExtraTerms: opts.graph?.maxExtraTerms,
-          predicates: opts.graph?.predicates,
-        })
-      : q;
-
   // --- Query parsing
-  const normTokens = tokenize(graphQuery).map((t) => t.term);
+  const normTokens = tokenize(q).map((t) => t.term);
 
   // Required phrases, canonicalized exactly as the plan records them.
   const requiredPhrases: string[][] = normalizeRequiredPhrases(q, opts);
@@ -635,34 +658,28 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
   // immediately below like every other candidate-producing stage.
   if (pack.chunks && normTokens.length > 0) {
     const queryTerms = new Set(normTokens);
-    for (const chunk of pack.chunks) {
-      const positionsByTerm = new Map<string, number[]>();
-      for (const { term, pos } of tokenize(chunk.fieldedText ?? chunk.text)) {
-        if (!queryTerms.has(term)) continue;
-        const positions = positionsByTerm.get(term);
-        if (positions) positions.push(pos);
-        else positionsByTerm.set(term, [pos]);
-      }
-      if (positionsByTerm.size === 0) continue;
+    for (const [index, matched] of matchFieldedTerms(pack.chunks, queryTerms, tokenize)) {
+      const chunk = pack.chunks[index];
       const entry: Candidate = candidates.get(chunk.id) ?? { tf: new Map(), pos: new Map() };
       // Field-only terms still count toward coverage. Insert any missing
       // postings in query order to preserve BM25 summation and receipt scores.
-      entry.fieldScore = positionsByTerm.size / queryTerms.size;
-      for (const term of queryTerms) {
-        const positions = positionsByTerm.get(term);
-        if (!positions) continue;
+      entry.fieldScore = matched.length / queryTerms.size;
+      let positionsByTerm: Map<string, number[]> | undefined;
+      for (const term of matched) {
         const tid = pack.lexicon.get(term);
-        if (tid === undefined) continue;
+        if (tid === undefined || (entry.tf.has(tid) && entry.pos.has(tid))) continue;
+        positionsByTerm ??= termPositions(chunkFieldedText(chunk), queryTerms, tokenize);
+        const positions = positionsByTerm.get(term) ?? [];
         if (!entry.tf.has(tid)) entry.tf.set(tid, positions.length);
         if (!entry.pos.has(tid)) entry.pos.set(tid, positions);
       }
       candidates.set(chunk.id, entry);
     }
-    applyHardConstraints(pack, candidates, { namespace: namespaceFilter, source: sourceFilter, requiredPhrases });
   }
+  applyHardConstraints(pack, candidates, { namespace: namespaceFilter, source: sourceFilter, requiredPhrases });
 
   // 2) Phrase-first rescue:
-  // If nothing matched the free tokens, but we do have required phrases,
+  // If no free-token match passes the hard constraints, but we do have required phrases,
   // build a fallback term set from ALL tokens that appear in those phrases and scan again.
   if (candidates.size === 0 && requiredPhrases.length > 0) {
     const phraseTokenIds = new Set<number>();
@@ -682,8 +699,8 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
     source: sourceFilter,
     requiredPhrases,
   });
-  // If still nothing, bail early
-  if (candidates.size === 0) return [];
+  // If still nothing, bail early, unless the claim graph can still add terms
+  if (candidates.size === 0 && opts.graph?.expand !== true) return [];
 
   // --- Heading overlap
   if (pack.headings?.length) {
@@ -710,19 +727,47 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
     proximityBonus: (cand) => proximityMultiplier(minCoverSpan(cand.pos)),
   });
 
+  // --- Terms taken from the best hits support the question and do not replace
+  // it. Rank them on their own, so that all of them together add `weight` times
+  // the score of one term.
   if (expansionOpts.enabled && prelim.length > 0) {
-    const expansionWeights = deriveExpansionTerms(pack, prelim, termSet, requiredPhrases, expansionOpts);
-    if (expansionWeights.size > 0) {
-      scanForTermIds(expansionWeights, { collectPositions: false, createCandidates: true });
-      applyHardConstraints(pack, candidates, {
-        namespace: namespaceFilter,
-        source: sourceFilter,
-        requiredPhrases,
-      });
-      prelim = rankBM25L(candidates, avgLen, docCount, dfs, pack.blockTokenLens, {
-        proximityBonus: (cand) => proximityMultiplier(minCoverSpan(cand.pos)),
-      });
+    const expansionTerms = deriveExpansionTerms(pack, prelim, termSet, requiredPhrases, expansionOpts);
+    if (expansionTerms.length > 0) {
+      const supported = new Map<number, Candidate>();
+      harvestTermPostings(postings, new Map(expansionTerms.map((tid) => [tid, 1])), supported, dfs, { collectPositions: false });
+      applyHardConstraints(pack, supported, { namespace: namespaceFilter, source: sourceFilter, requiredPhrases });
+      const scores = new Map(prelim.map((item) => [item.blockId, item.score]));
+      const share = expansionOpts.weight / expansionTerms.length;
+      for (const { blockId, score } of rankBM25L(supported, avgLen, docCount, dfs, pack.blockTokenLens)) {
+        scores.set(blockId, (scores.get(blockId) ?? 0) + share * score);
+      }
+      prelim = Array.from(scores, ([blockId, score]) => ({ blockId, score }));
+      prelim.sort((a, b) => b.score - a.score || a.blockId - b.blockId);
     }
+  }
+
+  // --- Claim graph terms support the question and do not replace it. Rank them
+  // on their own, then add that score with the weight of an expansion term.
+  if (opts.graph?.expand === true) {
+    const expanded = expandQueryWithGraph(pack, q, {
+      maxExtraTerms: opts.graph?.maxExtraTerms,
+      predicates: opts.graph?.predicates,
+    });
+    const asked = new Set(normTokens);
+    const graphTerms = new Map<number, number>();
+    for (const { term } of tokenize(expanded)) {
+      const tid = asked.has(term) ? undefined : pack.lexicon.get(term);
+      if (tid !== undefined) graphTerms.set(tid, 1);
+    }
+    const supported = new Map<number, Candidate>();
+    harvestTermPostings(postings, graphTerms, supported, dfs, { collectPositions: false });
+    applyHardConstraints(pack, supported, { namespace: namespaceFilter, source: sourceFilter, requiredPhrases });
+    const scores = new Map(prelim.map((item) => [item.blockId, item.score]));
+    for (const { blockId, score } of rankBM25L(supported, avgLen, docCount, dfs, pack.blockTokenLens)) {
+      scores.set(blockId, (scores.get(blockId) ?? 0) + GRAPH_TERM_WEIGHT * score);
+    }
+    prelim = Array.from(scores, ([blockId, score]) => ({ blockId, score }));
+    prelim.sort((a, b) => b.score - a.score || a.blockId - b.blockId);
   }
 
   if (prelim.length === 0) return [];
@@ -741,13 +786,16 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
     prelim = semanticResult.hits;
     semanticScores = semanticResult.semanticScores;
     blendedScores = semanticResult.blendedScores;
+    if (blendedScores && !(opts as QueryOptions & { __rawTailScores?: boolean }).__rawTailScores) {
+      prelim = rankTailLast(prelim, blendedScores);
+    }
   }
 
   const retrievalMode = semanticScores ? "hybrid" : "lexical";
 
   // --- Stable block-id ordering + de-dup/MMR. Relevance scores are never
   // modified by an unrelated query/text signature.
-  const pool = prelim.slice(0, topK * 5).map((r) => {
+  const toHit = (r: { blockId: number; score: number }): Hit => {
     const text = pack.blocks[r.blockId] || "";
     return {
       blockId: r.blockId,
@@ -769,10 +817,51 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
         modelId: semanticOpts.provider?.modelId ?? semanticOpts.sidecar?.modelId,
       },
     };
-  });
+  };
 
+  const pool = prelim.slice(0, topK * 5).map(toHit);
   const finalHits = diversifyAndDedupe(pool, { k: topK });
+  if (finalHits.length < topK && pool.length < prelim.length) {
+    fillPastDuplicates(finalHits, prelim.slice(pool.length, pool.length + MAX_FILL_MATCHES), topK, toHit);
+  }
   return finalHits;
+}
+
+/** Every further match costs a full text comparison, so a pack of copies must not slow a query without limit. */
+const MAX_FILL_MATCHES = 2000;
+
+/**
+ * Near-duplicates can use up the whole diversity pool and leave too few hits.
+ * Go on down the ranking and keep every hit that repeats none of the kept ones,
+ * until there are `k`.
+ */
+function fillPastDuplicates<T>(kept: Hit[], ranked: T[], k: number, toHit: (item: T) => Hit): void {
+  const keptTexts = new Set(kept.map((hit) => hit.text));
+  const keptGrams = kept.map((hit) => ngramSet(hit.text));
+  for (const item of ranked) {
+    if (kept.length >= k) return;
+    const hit = toHit(item);
+    if (keptTexts.has(hit.text)) continue;
+    const grams = ngramSet(hit.text);
+    if (keptGrams.some((other) => isNearDuplicate(grams, other))) continue;
+    kept.push(hit);
+    keptTexts.add(hit.text);
+    keptGrams.push(grams);
+  }
+}
+
+/**
+ * True when two 5-gram sets reach the near-duplicate cutoff of
+ * diversifyAndDedupe. Different texts are ruled out after a few grams.
+ */
+function isNearDuplicate(a: Set<string>, b: Set<string>): boolean {
+  let shared = a.size; // An upper bound until every gram of `a` is checked.
+  const differs = () => shared / (a.size + b.size - shared) < 0.92;
+  for (const gram of a) {
+    if (differs()) return false;
+    if (!b.has(gram)) shared--;
+  }
+  return !differs();
 }
 
 export function lexConfidence(hits: Array<{ score: number }>): number {
@@ -784,7 +873,14 @@ export function lexConfidence(hits: Array<{ score: number }>): number {
   return clamp01(0.65 * gapRatio + 0.35 * strength);
 }
 
+/**
+ * Set when a stored Cortex trace is verified. An older core made some traces
+ * with an embedding that did not fit, and these must still replay.
+ */
+export type ReplayOptions = QueryOptions & { __replay?: boolean };
+
 type ResolvedSemanticOpts = {
+  replay: boolean;
   enabled: boolean;
   mode: "rerank";
   topN: number;
@@ -803,7 +899,43 @@ function shouldRerankWithSemantic(pack: Pack, opts: ResolvedSemanticOpts, confid
   if (!opts.queryEmbedding) {
     throw new Error("query(...): semantic.queryEmbedding (Float32Array) is required when semantic.enabled=true.");
   }
+  if (!opts.replay) {
+    const problem = opts.sidecar
+      ? queryEmbeddingProblem(opts.queryEmbedding, sidecarVectors(opts.sidecar), "the sidecar")
+      : queryEmbeddingProblem(opts.queryEmbedding, pack.semantic!);
+    if (problem) throw new Error(`query(...): semantic.queryEmbedding ${problem}`);
+  }
   return opts.force || confidence < opts.minLexConfidence;
+}
+
+/** Why the vectors of the pack or the sidecar cannot be compared with this embedding. */
+export function queryEmbeddingProblem(
+  embedding: Float32Array,
+  semantic: { dims?: number; modelId: string },
+  owner = "this pack"
+): string | undefined {
+  if (semantic.dims !== undefined && embedding.length !== semantic.dims) {
+    // The id comes from a file, so it is shown only when it is plain.
+    const model = typeof semantic.modelId === "string" && /^[\w@.:/+ -]{1,100}$/.test(semantic.modelId) ? `: "${semantic.modelId}"` : "";
+    return `has ${embedding.length} values, but the vectors of ${owner} have ${semantic.dims}. Use the model that made them${model}.`;
+  }
+  for (let i = 0; i < embedding.length; i++) {
+    if (!Number.isFinite(embedding[i])) return "must contain only finite numbers.";
+  }
+  return undefined;
+}
+
+/** A sidecar that cannot be read is left to rerankCandidates, which refuses it. */
+function sidecarVectors(sidecar: SemanticSidecar): { dims?: number; modelId: string } {
+  try {
+    const { dimension, modelId } = sidecar as Partial<SemanticSidecar>;
+    return {
+      dims: typeof dimension === "number" ? dimension : undefined,
+      modelId: typeof modelId === "string" ? modelId : "",
+    };
+  } catch {
+    return { modelId: "" };
+  }
 }
 
 function resolveSemanticSidecar(sidecar?: SemanticSidecar, sidecarPath?: string): SemanticSidecar | undefined {
@@ -899,6 +1031,30 @@ function rerankLexicalHitsWithSemantic(
   return { hits: [...reranked, ...tail], semanticScores, blendedScores };
 }
 
+/**
+ * Reranked scores are at most 1, but hits past semantic.topN still have their
+ * lexical scores, which are often larger. The de-dupe/MMR step and every
+ * caller compare `score`, so move those hits, in their order, below the
+ * reranked ones. `evidence.lexicalScore` keeps the original value.
+ */
+function rankTailLast(
+  hits: Array<{ blockId: number; score: number }>,
+  reranked: ReadonlyMap<number, number>
+): Array<{ blockId: number; score: number }> {
+  let lowestReranked = Infinity;
+  let highestTail = -Infinity;
+  for (const { blockId, score } of hits) {
+    if (!Number.isFinite(score)) continue;
+    if (reranked.has(blockId)) lowestReranked = Math.min(lowestReranked, score);
+    else highestTail = Math.max(highestTail, score);
+  }
+  if (lowestReranked === Infinity || highestTail === -Infinity) return hits;
+  const shift = highestTail - lowestReranked + 1;
+  return hits.map((hit) =>
+    reranked.has(hit.blockId) ? hit : { blockId: hit.blockId, score: hit.score - shift }
+  );
+}
+
 function scoreSemanticInt8(
   queryQ: Int8Array,
   queryScale: number,
@@ -963,8 +1119,8 @@ function deriveExpansionTerms(
   baseTermSet: Set<number>,
   requiredPhrases: string[][],
   opts: { docs: number; terms: number; weight: number; minTermLength: number }
-): Map<number, number> {
-  if (prelim.length === 0 || opts.weight <= 0) return new Map();
+): number[] {
+  if (prelim.length === 0 || opts.weight <= 0) return [];
 
   const forbidden = new Set(baseTermSet);
   for (const seq of requiredPhrases) {
@@ -996,11 +1152,10 @@ function deriveExpansionTerms(
     }
   }
 
-  const selected = [...termScores.entries()]
+  return [...termScores.entries()]
     .sort((a, b) => b[1] - a[1])
-    .slice(0, opts.terms);
-
-  return new Map(selected.map(([tid, score]) => [tid, opts.weight * Math.max(0.5, Math.min(1.5, score))]));
+    .slice(0, opts.terms)
+    .map(([tid]) => tid);
 }
 
 /** Ordered phrase check using the SAME tokenizer/normalizer path as the index. */

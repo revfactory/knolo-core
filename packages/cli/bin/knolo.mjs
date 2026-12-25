@@ -9,7 +9,6 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
-  rmSync,
   statSync,
   watch,
   writeFileSync,
@@ -20,6 +19,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadCoreModule } from './load-core.mjs';
+import { removeTempDir } from './remove-temp-dir.mjs';
 import { createRequire } from 'node:module';
 import {
   isHubAddInvocation,
@@ -32,9 +32,12 @@ import {
   runHubWhoami,
   runHubYank,
 } from './registry/commands.mjs';
+import { splitDocuments } from './sections.mjs';
 import { runHubAsk } from './registry/ask.mjs';
+import { isMcpOutput, writeMcpImage } from './mcp-image.mjs';
 import { runHubOutdated } from './registry/outdated.mjs';
 import { describeRegistryListPages } from './registry/pages.mjs';
+import { passageFor } from './passage.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -54,6 +57,9 @@ const SKIP_DIRS = new Set([
   '.dfx',
   '.cargo-target',
 ]);
+// A Python virtual environment holds the texts of installed packages, as
+// node_modules does. Its folder can have any name, but always has this file.
+const VIRTUAL_ENV_FILE = 'pyvenv.cfg';
 const SUBCOMMANDS = new Set([
   'init',
   'add',
@@ -297,7 +303,10 @@ ${describeRegistryListPages('packs')}
     publish:
       'Usage: knolo publish <pack.knolo> --slug <slug> --version <version> --license <SPDX> [--publisher <handle>] [--readme <text>] [--sources <text>] [--intended-use <text>] [--category <id>] [--private] [--allow-private] [--allow-findings] [--json] [--registry <url>]\n\nA V5 image is checked locally before the account request. A finding stops the publish unless --allow-findings is set. Memory and transcripts need --allow-private. The override is printed. Uses the stored dashboard token as Authorization: Bearer kno_…. Hub issues a public Blob PUT grant; the CLI never needs PACKS_READ_WRITE_TOKEN.\nUploads go to the grant URL without the kno_ token. Complete sends the public Blob URL, then Hub verifies before release.\n--category is repeatable, from 1 to 3 of coding, math, science, news, business, security, writing, general. A new pack needs at least one. --private releases an owner-only pack on a Business or Enterprise plan. The success text omits the Blob URL.',
     yank: 'Usage: knolo yank <publisher>/<slug>@<version> [--json] [--registry <url>]\n\nUses the stored token as Authorization: Bearer kno_…. Yank is owner-only and leaves the public Blob in place.',
-    build: 'Usage: knolo build',
+    build: `Usage: knolo build [--mcp]
+
+Builds the pack of knolo.config.json.
+--mcp also writes a V5 image of the same files, its policy, and knolo-mcp.json next to the pack, so that an agent can search the files through @knolo/mcp.`,
     query:
       'Usage: knolo query <question|EQL> [--pack <path>] [--k <number>] [--receipt <file>] [--json]\n\nV4 packs accept natural-language queries. V5 images require bounded EQL such as: FROM chunk SEARCH "billing" LIMIT 5.',
     inspect: 'Usage: knolo inspect <pack.knolo>',
@@ -376,7 +385,7 @@ and it is not Knolo Hub. offer --via uploads to that relay instead of serve.`,
   knolo skill init <name> [--dir <parent>]
   knolo skill check [<dir>] [--query <text>] [--json]
   knolo skill pack [<dir>] [--out <dir>] [--json]
-  knolo skill publish <pack> [--category <id>] [--registry <url>] [--json]
+  knolo skill publish <pack> --category <id> [--registry <url>] [--json]
   knolo skill publish <pack> --hub <dir> [--json]
   knolo skill install <publisher>/<name> [--dir <path>] [--registry <url>] [--json]
   knolo skill install <name> --hub <dir> [--dir <path>] [--json]
@@ -414,7 +423,7 @@ The example adapter is examples/persona-chat.`,
       'Usage: knolo verify-attestation <attestation.json> [--composition composition.json] [--public-key key.json] [--keyring keyring.json] [--now <ms>] [--content-only]\n\nSame check as knolo attest verify. A bad signature exits 1 even when the content root matches. --content-only checks the content root and ignores the envelope. statement used is not a truth verdict. Hub attested: true is unrelated.',
     icp: 'Usage: knolo icp <command> [options]',
     'semantic:index':
-      'Usage: knolo semantic:index --pack <path> [--out <path>] [--model <id>] [--endpoint <url>]',
+      'Usage: knolo semantic:index --pack <path> [--out <path>] [--model <id>] [--endpoint <url>] [--timeout-ms <ms>]\n\n--timeout-ms is the time limit for each request to Ollama. The default is 30000. Set a higher value for a large model or a slow computer.',
     'semantic:inspect': 'Usage: knolo semantic:inspect --sidecar <path>',
     'semantic:validate':
       'Usage: knolo semantic:validate --pack <path> --sidecar <path> --model <id>',
@@ -546,6 +555,10 @@ function validateConfig(config) {
       throw createError(`sources[${i}].name must be a string.`);
     if (!s?.path || typeof s.path !== 'string')
       throw createError(`sources[${i}].path must be a string.`);
+    if (s.split !== undefined && s.split !== 'headings')
+      throw createError(
+        `sources[${i}].split must be "headings" when it is set.`
+      );
   }
   if (!config.output?.path || typeof config.output.path !== 'string') {
     throw createError(`${CONFIG_FILE} must include output.path.`);
@@ -611,10 +624,15 @@ async function cmdAddLocal(args) {
     throw createError(`Source path does not exist: ${sourcePath}`);
 
   const config = readConfig();
+  // The config is shared between systems, so a relative path typed with Windows
+  // separators is stored with "/". path.sep leaves a POSIX backslash alone.
+  const portable = path.isAbsolute(sourcePath)
+    ? sourcePath
+    : sourcePath.replaceAll(path.sep, '/');
   const normalized =
-    sourcePath.startsWith('.') || path.isAbsolute(sourcePath)
-      ? sourcePath
-      : `./${sourcePath}`;
+    portable.startsWith('.') || path.isAbsolute(portable)
+      ? portable
+      : `./${portable}`;
   const existing = config.sources.find((s) => s.name === name);
   if (existing) {
     existing.path = normalized;
@@ -723,7 +741,7 @@ function withArgumentFile(prefix, contents, run) {
     writeFileSync(argumentFile, contents, 'utf8');
     return run(argumentFile);
   } finally {
-    rmSync(tempDir, { recursive: true, force: true });
+    removeTempDir(tempDir);
   }
 }
 
@@ -753,6 +771,13 @@ function runDfx(args, { cwd = process.cwd() } = {}) {
   }
 }
 
+function isSkippedDir(dir) {
+  return (
+    SKIP_DIRS.has(path.basename(dir)) ||
+    existsSync(path.join(dir, VIRTUAL_ENV_FILE))
+  );
+}
+
 async function walkDir(dir) {
   const out = [];
   const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -761,7 +786,7 @@ async function walkDir(dir) {
     const full = path.join(dir, entry.name);
     if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) {
-      if (SKIP_DIRS.has(entry.name)) continue;
+      if (isSkippedDir(full)) continue;
       out.push(...(await walkDir(full)));
     } else if (
       entry.isFile() &&
@@ -799,31 +824,93 @@ async function collectSourceFiles(sources) {
   return files;
 }
 
-async function buildFromConfig(core, { silent = false } = {}) {
+async function buildFromConfig(core, { silent = false, mcp = false } = {}) {
   const start = Date.now();
   const config = readConfig();
   const files = await collectSourceFiles(config.sources);
-  if (files.length === 0)
-    throw createError('No supported files found (.md, .txt, .json).');
+  const leftOut = await describeLeftOut(config.sources.map((s) => s.path));
+  if (files.length === 0) throw noSupportedFilesError(leftOut);
 
-  const { docs, skipped } = buildDocsFromFiles(files, process.cwd());
+  const isDocument = ({ absolutePath }) =>
+    !isMcpOutput(absolutePath, path.resolve(config.output.path));
+  const { docs, skipped } = buildDocsFromFiles(
+    files.filter(isDocument),
+    process.cwd()
+  );
 
-  const bytes = await core.buildPack(docs);
+  const blocks = splitDocuments(docs, config.sources);
+  const bytes = await core.buildPack(blocks);
   const outPath = path.resolve(process.cwd(), config.output.path);
   mkdirSync(path.dirname(outPath), { recursive: true });
   writeFileSync(outPath, Buffer.from(bytes));
+  const server = mcp ? await writeMcpImage(core, docs, outPath) : undefined;
 
   if (!silent) {
     for (const rel of skipped) console.log(`• skipped empty file ${rel}`);
+    printLeftOut(leftOut);
     console.log(`✔ indexed ${docs.length} files`);
+    if (blocks.length !== docs.length)
+      console.log(`✔ split them into ${blocks.length} sections`);
     console.log(`✔ wrote ${path.relative(process.cwd(), outPath)}`);
+    if (server) printMcpImage(server);
     console.log(`✔ build completed in ${Date.now() - start}ms`);
   }
   return { config, outPath };
 }
 
-async function cmdBuild(core) {
-  await buildFromConfig(core);
+async function cmdBuild(core, args = []) {
+  await buildFromConfig(core, { mcp: args.includes('--mcp') });
+}
+
+function printMcpImage({ imagePath, configPath, chunkCount }) {
+  const relative = (file) => path.relative(process.cwd(), file);
+  console.log(`✔ wrote ${relative(imagePath)} with ${chunkCount} passages`);
+  console.log(`✔ wrote ${relative(configPath)}. An agent starts the server with:`);
+  console.log(`    npx -y @knolo/mcp --config "${configPath}"`);
+}
+
+/** Files that walkDir() passes over, as a map of path to kind. */
+async function findLeftOut(dir, leftOut) {
+  if (!(await fs.lstat(dir)).isDirectory()) return;
+  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    const extension = path.extname(entry.name).toLowerCase();
+    if (entry.isSymbolicLink()) leftOut.set(full, 'symbolic link');
+    else if (entry.isDirectory()) {
+      if (!SKIP_DIRS.has(entry.name)) await findLeftOut(full, leftOut);
+    } else if (
+      !SUPPORTED_EXTENSIONS.has(extension) &&
+      !entry.name.startsWith('.')
+    ) {
+      leftOut.set(full, extension || 'without extension');
+    }
+  }
+}
+
+/** "4 left out: 3 .mdx, 1 .html", or an empty text when there are none. */
+async function describeLeftOut(paths) {
+  const leftOut = new Map();
+  for (const item of paths)
+    await findLeftOut(path.resolve(process.cwd(), item), leftOut);
+  if (leftOut.size === 0) return '';
+  const counts = new Map();
+  for (const kind of leftOut.values())
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  const kinds = [...counts]
+    .sort(([a, m], [b, n]) => n - m || (a < b ? -1 : 1))
+    .map(([kind, count]) => `${count} ${kind}`);
+  const shown = kinds.length > 5 ? [...kinds.slice(0, 5), '…'] : kinds;
+  return `${leftOut.size} left out: ${shown.join(', ')}`;
+}
+
+function noSupportedFilesError(leftOut) {
+  return createError(
+    `No supported files found (.md, .txt, .json).${leftOut && ` ${leftOut}.`}`
+  );
+}
+
+function printLeftOut(leftOut) {
+  if (leftOut) console.log(`• ${leftOut} (Knolo reads .md, .txt, and .json)`);
 }
 
 async function collectNamedFiles(sourceName, inputPath) {
@@ -850,6 +937,29 @@ async function collectNamedFiles(sourceName, inputPath) {
   }));
 }
 
+// Windows PowerShell 5.1 redirection writes UTF-16 with a byte order mark. A
+// UTF-8 mark stays in the text, so a pack from UTF-8 files keeps its digest.
+function readSourceText(absolutePath, rel) {
+  const bytes = readFileSync(absolutePath);
+  let encoding = 'utf-8';
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) encoding = 'utf-16le';
+  else if (bytes[0] === 0xfe && bytes[1] === 0xff) encoding = 'utf-16be';
+  try {
+    return new TextDecoder(encoding, {
+      fatal: true,
+      ignoreBOM: encoding === 'utf-8',
+    }).decode(bytes);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    console.warn(
+      `⚠ ${rel} is not valid ${encoding.toUpperCase()} text. Unreadable characters were replaced. Save it as UTF-8 to keep them.`
+    );
+    return encoding === 'utf-8'
+      ? bytes.toString('utf8')
+      : new TextDecoder(encoding).decode(bytes);
+  }
+}
+
 // buildPack rejects a doc whose text is empty or only whitespace, so an empty
 // placeholder file must not reach it. Skip those files and name them.
 function buildDocsFromFiles(files, rootDir) {
@@ -863,7 +973,7 @@ function buildDocsFromFiles(files, rootDir) {
   });
   ordered.sort((a, b) => Buffer.compare(a.key, b.key));
   for (const { file, rel } of ordered) {
-    const text = readFileSync(file.absolutePath, 'utf8');
+    const text = readSourceText(file.absolutePath, rel);
     if (!text.trim()) {
       skipped.push(rel);
       continue;
@@ -917,8 +1027,8 @@ async function cmdIcpBuildPack(core, args) {
 
   const resolvedInput = path.resolve(process.cwd(), docsDir);
   const files = await collectNamedFiles('docs', docsDir);
-  if (!files.length)
-    throw createError('No supported files found (.md, .txt, .json).');
+  const leftOut = await describeLeftOut([docsDir]);
+  if (!files.length) throw noSupportedFilesError(leftOut);
 
   const rootDir = statSync(resolvedInput).isDirectory()
     ? resolvedInput
@@ -931,6 +1041,7 @@ async function cmdIcpBuildPack(core, args) {
   writeFileSync(outPath, Buffer.from(bytes));
 
   for (const rel of skipped) console.log(`• skipped empty file ${rel}`);
+  printLeftOut(leftOut);
   console.log(`✔ indexed ${docs.length} files`);
   console.log(`✔ wrote ${path.relative(process.cwd(), outPath)}`);
   console.log('✔ lexical-only pack build completed');
@@ -1141,8 +1252,10 @@ async function cmdQuery(core, args) {
       ? core.queryWithReceipt(kb, question, { topK })
       : null;
   if (receiptResult && opts.receipt) {
+    const receiptPath = path.resolve(process.cwd(), opts.receipt);
+    mkdirSync(path.dirname(receiptPath), { recursive: true });
     writeFileSync(
-      path.resolve(process.cwd(), opts.receipt),
+      receiptPath,
       `${JSON.stringify(receiptResult.receipt, null, 2)}\n`
     );
   }
@@ -1151,7 +1264,7 @@ async function cmdQuery(core, args) {
     title: kb.headings?.[hit.blockId] || hit.source || `Block ${hit.blockId}`,
     source: hit.source || kb.docIds?.[hit.blockId] || 'unknown',
     score: Number(hit.score.toFixed(4)),
-    snippet: querySnippet(hit.text),
+    snippet: querySnippet(passageFor(hit.text, question)),
   }));
 
   if (opts.json) {
@@ -1198,16 +1311,21 @@ async function cmdQueryV5(core, bytes, imagePath, expression, opts) {
   const image = core.mountKnowledgeImageV5(bytes);
   const result = core.queryKnowledgeImageV5(image, expression);
   if (opts.receipt) {
-    writeFileSync(
-      path.resolve(process.cwd(), opts.receipt),
-      `${JSON.stringify(result, null, 2)}\n`
-    );
+    const receiptPath = path.resolve(process.cwd(), opts.receipt);
+    mkdirSync(path.dirname(receiptPath), { recursive: true });
+    writeFileSync(receiptPath, `${JSON.stringify(result, null, 2)}\n`);
   }
   const objects = new Map(image.objects.map((object) => [object.id, object]));
   const hits = result.hits.map((hit) => {
     const object = objects.get(hit.objectId);
     const text = object
-      ? querySnippet(new TextDecoder().decode(object.bytes))
+      ? querySnippet(
+          passageFor(
+            new TextDecoder().decode(object.bytes),
+            result.plan.search ?? '',
+            { insideWords: true }
+          )
+        )
       : '';
     const metadata = object?.meta ?? {};
     const source =
@@ -1464,6 +1582,10 @@ async function cmdDiff(core, args) {
     const bytes = Uint8Array.from(
       readFileSync(path.resolve(process.cwd(), file))
     );
+    if (core.isKnowledgeImageV5?.(bytes))
+      throw createError(
+        `diff compares V4 packs, and ${file} is a V5 image. Run knolo v5 info on each image to compare stateRoot.`
+      );
     return { bytes, pack: await mountPackFromBytes(core, bytes) };
   };
   const a = await load(positional[0]);
@@ -1682,8 +1804,22 @@ async function loadOllamaProvider() {
   );
 }
 
+function parseTimeoutMs(value) {
+  const timeoutMs = Number(value);
+  // Node runs a timer above this limit after 1 ms.
+  if (!/^\d+$/.test(value) || timeoutMs < 1 || timeoutMs > 0x7fffffff) {
+    throw createError(
+      '--timeout-ms must be a positive integer from 1 to 2147483647.'
+    );
+  }
+  return timeoutMs;
+}
+
 async function cmdSemanticIndex(core, args) {
   const flags = parseKeyValueArgs(args);
+  const timeoutMs = Object.hasOwn(flags, 'timeout-ms')
+    ? parseTimeoutMs(flags['timeout-ms'])
+    : undefined;
   const packPath = path.resolve(
     process.cwd(),
     flags.pack || 'dist/knowledge.knolo'
@@ -1706,7 +1842,11 @@ async function cmdSemanticIndex(core, args) {
     );
   const pack = await mountPackFromBytes(core, bytes);
   const OllamaEmbeddingProvider = await loadOllamaProvider();
-  const provider = new OllamaEmbeddingProvider({ modelId, endpoint });
+  const provider = new OllamaEmbeddingProvider({
+    modelId,
+    endpoint,
+    timeoutMs,
+  });
   const vectors = await provider.embedTexts(pack.blocks);
   const sidecar = {
     version: 1,
@@ -1720,6 +1860,7 @@ async function cmdSemanticIndex(core, args) {
       vector: Array.from(core.normalizeVector(vector)),
     })),
   };
+  mkdirSync(path.dirname(outPath), { recursive: true });
   writeFileSync(outPath, core.serializeSidecar(sidecar));
   console.log(`✔ wrote ${path.relative(process.cwd(), outPath)}`);
 }
@@ -1797,8 +1938,9 @@ function listDirectoriesRecursively(root) {
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      if (SKIP_DIRS.has(entry.name)) continue;
-      dirs.push(path.join(dirs[i], entry.name));
+      const full = path.join(dirs[i], entry.name);
+      if (isSkippedDir(full)) continue;
+      dirs.push(full);
     }
   }
   return dirs;
@@ -2117,7 +2259,9 @@ async function runDirectMode(core, firstArg, restArgs) {
   }
 
   const bytes = await core.buildPack(docs, options);
-  writeFileSync(path.resolve(process.cwd(), outFile), Buffer.from(bytes));
+  const outPath = path.resolve(process.cwd(), outFile);
+  mkdirSync(path.dirname(outPath), { recursive: true });
+  writeFileSync(outPath, Buffer.from(bytes));
   console.log(`✔ wrote ${outFile}`);
 }
 
@@ -2222,7 +2366,7 @@ async function main() {
       if (command === 'yank') return await runHubYank(commandArgs);
 
       const core = await loadCore();
-      if (command === 'build') return await cmdBuild(core);
+      if (command === 'build') return await cmdBuild(core, commandArgs);
       if (command === 'query') return await cmdQuery(core, commandArgs);
       if (command === 'inspect') return await cmdInspect(core, commandArgs);
       if (command === 'migrate') return await cmdMigrate(core, commandArgs);
@@ -2251,7 +2395,11 @@ async function main() {
     );
     if (global.debug && error instanceof Error && error.stack)
       console.error(error.stack);
-    process.exit(error?.exitCode ?? 1);
+    // Let pending output and closing sockets finish. Calling process.exit() here
+    // aborts Node 24 on Windows when a request has just completed. The timer
+    // only fires when the failed command left something open, such as a watcher.
+    process.exitCode = error?.exitCode ?? 1;
+    setTimeout(() => process.exit(), 1000).unref();
   }
 }
 

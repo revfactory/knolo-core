@@ -4,6 +4,7 @@
  * Produces a compact, deterministic “context patch” from ranked hits.
  */
 
+import { passageStart } from './passage.js';
 import type { Hit } from './query.js';
 import { PROMISE_THEN } from './utils/promise_then.js';
 
@@ -224,7 +225,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 export function makeContextPatch(
   hits: Hit[],
-  opts: { budget?: 'mini' | 'small' | 'full' } = {}
+  opts: { budget?: 'mini' | 'small' | 'full'; query?: string } = {}
 ): ContextPatch {
   if (!Array.isArray(hits)) {
     throw new TypeError('Context patch hits must be an array.');
@@ -234,6 +235,10 @@ export function makeContextPatch(
   }
   const rawBudget = hasOwn(opts, 'budget') ? opts.budget : undefined;
   const budget = rawBudget === undefined ? 'small' : rawBudget;
+  const question = hasOwn(opts, 'query') ? opts.query : undefined;
+  if (question !== undefined && typeof question !== 'string') {
+    throw new TypeError('Context patch query must be a string when provided.');
+  }
   const limits = {
     mini: { snippets: 3, chars: 240 },
     small: { snippets: 6, chars: 420 },
@@ -263,6 +268,7 @@ export function makeContextPatch(
   }
   const count = Math.min(hitLength, limit.snippets);
   const snippets: Array<{ text: string; source?: string }> = [];
+  const passages: string[] = [];
   for (let i = 0; i < count; i++) {
     if (hits.length !== hitLength) {
       throw new TypeError('Context patch hits array mutated during traversal.');
@@ -288,16 +294,16 @@ export function makeContextPatch(
     if (source !== undefined && typeof source !== 'string') {
       throw new TypeError('Context patch hit source must be a string when provided.');
     }
-    snippets.push({
-      text: truncate(text, limit.chars),
-      source,
-    });
+    const start = question ? passageStart(text, question, limit.chars) : 0;
+    const passage = truncate(text.slice(start), limit.chars);
+    passages.push(passage);
+    snippets.push({ text: start > 0 ? '…' + passage : passage, source });
   }
   if (hits.length !== hitLength) {
     throw new TypeError('Context patch hits array mutated during traversal.');
   }
   // Build background summary from first two snippets by extracting first sentence
-  const background = snippets.slice(0, 2).map((s) => firstSentence(s.text));
+  const background = passages.slice(0, 2).map(firstSentence);
   return {
     background,
     snippets,
@@ -306,8 +312,13 @@ export function makeContextPatch(
   };
 }
 
+// Most languages put a space after the stop. Chinese and Japanese do not, but
+// their stop can also stand inside a quote (「行く。」と言った), which goes on.
+const FIRST_SENTENCE =
+  /^(.{10,200}?(?:[.!?।؟۔](?=\s)|[。！？｡](?![。！？｡」』）”’])))/;
+
 function firstSentence(text: string): string {
-  const m = text.match(/^(.{10,200}?[.!?])\s/);
+  const m = text.match(FIRST_SENTENCE);
   if (m) return m[1];
   return prefix(text, 160);
 }

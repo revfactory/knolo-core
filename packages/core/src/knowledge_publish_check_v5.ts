@@ -9,8 +9,10 @@ import { getTextDecoder, getTextEncoder } from './utils/utf8.js';
 
 const EMAIL_ADDRESS = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/u;
 
+// The same home folder can also be written as a file URL, through a WSL or Git
+// Bash drive folder, or with another case on Windows, where case is ignored.
 const HOME_PATH =
-  /(?:^|[\s"'`=(])(?:~\/|\/home\/|\/Users\/|[A-Za-z]:[\\/]Users[\\/])/u;
+  /(?:^|[\s"'`=(])(?:~\/|(?:file:(?:\/\/(?:localhost)?)?)?(?:\/home\/|\/(?:(?:mnt\/)?[A-Za-z]\/)?Users\/|\/?[A-Za-z](?::|%3[Aa])[\\/][Uu][Ss][Ee][Rr][Ss][\\/]))/u;
 
 const PRIVATE_SCOPES = new Set(['memory', 'transcripts']);
 const TEXT_CONTROLS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu;
@@ -41,7 +43,8 @@ export const KNOWLEDGE_PUBLISH_SECRET_RULES_V5: ReadonlyArray<KnowledgePublishSe
   [
     {
       id: 'private-key',
-      pattern: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/u,
+      // An OpenPGP export names its block "PGP PRIVATE KEY BLOCK".
+      pattern: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/u,
     },
     // ghp_ personal, gho_ OAuth, ghu_ user-to-server, ghs_ server-to-server,
     // ghr_ refresh.
@@ -49,21 +52,46 @@ export const KNOWLEDGE_PUBLISH_SECRET_RULES_V5: ReadonlyArray<KnowledgePublishSe
     { id: 'github-fine-grained-pat', pattern: /\bgithub_pat_[A-Za-z0-9_]+\b/u },
     // AKIA long-lived keys and ASIA temporary STS keys.
     { id: 'aws-access-key', pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/u },
-    { id: 'google-api-key', pattern: /\bAIza[0-9A-Za-z_-]{35}\b/u },
+    // A key can end in "-", where \b finds no word boundary.
+    {
+      id: 'google-api-key',
+      pattern: /\bAIza[0-9A-Za-z_-]{35}(?:\b|(?<=-))/u,
+    },
     { id: 'slack-token', pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/u },
     { id: 'stripe-live-key', pattern: /\b(?:sk|rk)_live_[0-9A-Za-z]{16,}\b/u },
+    // HTTP ignores case in the scheme name. In lower case the word is also
+    // common in prose, so the text after it must contain a digit there.
     {
       id: 'bearer-token',
-      pattern: /\bBearer[ \t]+[A-Za-z0-9\-._~+/]{20,}={0,2}\b/u,
+      pattern:
+        /\b(?:Bearer[ \t]+|[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+(?=[A-Za-z\-._~+/]*[0-9]))[A-Za-z0-9\-._~+/]{20,}={0,2}\b/u,
     },
     { id: 'hub-token', pattern: /\bkno_[A-Za-z0-9]{16,}\b/u },
     { id: 'npm-token', pattern: /\bnpm_[A-Za-z0-9]{36}\b/u },
+    // A PyPI token starts with the encoded name of its site: pypi.org or
+    // test.pypi.org.
+    {
+      id: 'pypi-token',
+      pattern:
+        /\bpypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZ)[0-9A-Za-z_-]{50,}/u,
+    },
     { id: 'gitlab-token', pattern: /\bglpat-[0-9A-Za-z_-]{20,}/u },
-    { id: 'ai-api-key', pattern: /\bsk-(?:ant|proj)-[0-9A-Za-z_-]{20,}/u },
+    {
+      id: 'ai-api-key',
+      // Anthropic and OpenAI project keys, every other OpenAI key by the
+      // T3BlbkFJ inside it, then OpenRouter, Hugging Face, Groq, xAI and
+      // Perplexity keys by their prefix and exact length.
+      pattern:
+        /\bsk-(?:(?:ant|proj)-[0-9A-Za-z_-]{20,}|[0-9A-Za-z_-]{20,120}T3BlbkFJ[0-9A-Za-z_-]{20}|or-v1-[0-9a-f]{64}\b)|\b(?:hf_[0-9A-Za-z]{34}|gsk_[0-9A-Za-z]{52}|xai-[0-9A-Za-z_]{80}|pplx-[0-9A-Za-z]{48})\b/u,
+    },
     {
       id: 'slack-webhook',
       pattern:
         /\bhooks\.slack\.com\/services\/T[0-9A-Z]+\/B[0-9A-Z]+\/[0-9A-Za-z]{20,}/u,
+    },
+    {
+      id: 'slack-app-token',
+      pattern: /\bxapp-[0-9]-[0-9A-Z]+-[0-9]+-[0-9a-f]{64}\b/u,
     },
     {
       id: 'env-secret',
@@ -73,8 +101,11 @@ export const KNOWLEDGE_PUBLISH_SECRET_RULES_V5: ReadonlyArray<KnowledgePublishSe
       // A bare TOKEN suffix also names tokenizer special tokens and token
       // counts (PAD_TOKEN = "<pad>", EOS_TOKEN, MAX_TOKEN = 512), which are
       // common in ML code samples and are not credentials.
+      // The lookahead skips a line that holds no secret itself: empty quotes,
+      // or only a read of an environment variable in shell or Python, such as
+      // $API_KEY, "${API_KEY:-}", os.getenv("API_KEY") or os.environ["API_KEY"].
       pattern:
-        /^[ \t]*(?:export[ \t]+)?(?:[A-Z][A-Z0-9]*_)*(?:SECRET|SECRET_KEY|API_KEY|API_TOKEN|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_TOKEN|ACCESS_KEY|PRIVATE_KEY|(?<!(?:^|[ \t_])(?:PAD|UNK|BOS|EOS|SOS|EOT|SEP|CLS|MASK|START|END|STOP|SPECIAL|MAX|MIN|NUM)_)TOKEN|PASSWORD|PASSWD)[ \t]*=[ \t]*\S+|^[ \t]*(?:export[ \t]+)?DATABASE_URL[ \t]*=[ \t]*\S+/mu,
+        /^[ \t]*(?:export[ \t]+)?(?:(?:[A-Z][A-Z0-9]*_)*(?:SECRET|SECRET_KEY|API_KEY|API_TOKEN|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_TOKEN|ACCESS_KEY|PRIVATE_KEY|(?<!(?:^|[ \t_])(?:PAD|UNK|BOS|EOS|SOS|EOT|SEP|CLS|MASK|START|END|STOP|SPECIAL|MAX|MIN|NUM)_)TOKEN|PASSWORD|PASSWD)|DATABASE_URL)[ \t]*=[ \t]*(?!(?:""|''|"?\$(?:[A-Z][A-Z0-9_]*|\{[A-Z][A-Z0-9_]*(?::?-)?\})"?|(?:os\.)?(?:getenv\(|environ\.get\(|environ\[)["'][A-Z][A-Z0-9_]*["'](?:,[ \t]*(?:""|''|None))?[)\]])[ \t]*(?:;[ \t]*)?$)\S+/mu,
     },
   ];
 

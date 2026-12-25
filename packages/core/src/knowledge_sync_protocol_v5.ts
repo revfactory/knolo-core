@@ -1,3 +1,4 @@
+import { signatureError } from './utils/signature_error.js';
 import {
   canonicalCbor,
   digestBytes,
@@ -11,6 +12,7 @@ import {
   type KnowledgeSyncSummaryV1,
 } from './knowledge_sync_v5.js';
 import type { Ed25519AuthorityKeyringV1 } from './knowledge_crypto_v5.js';
+import { callOnHost } from './utils/host_callback.js';
 import { PROMISE_THEN as promiseThen } from './utils/promise_then.js';
 
 export type KnowledgeSyncRequestV1 = {
@@ -96,8 +98,8 @@ export function verifyKnowledgeSyncRequestV5(request: KnowledgeSyncRequestV1, op
   if (typeof opts.resolveKey !== 'function' || typeof opts.verifySignature !== 'function') throw new Error('V5 sync request signature verification failed.');
   const key = copyNonDetachedBytes(opts.resolveKey(requestSnap.sender, requestSnap.algorithm, requestSnap.keyId));
   if (!key || key.length === 0) throw new Error('V5 sync request signature verification failed.');
-  const verified = opts.verifySignature(requestSnap.algorithm, key, syncRequestPayloadFromSnapshot(requestSnap), requestSnap.signature.slice());
-  if (verified !== true) throw new Error('V5 sync request signature verification failed.');
+  const verified: unknown = opts.verifySignature(requestSnap.algorithm, key, syncRequestPayloadFromSnapshot(requestSnap), requestSnap.signature.slice());
+  if (verified !== true) throw signatureError('V5 sync request signature verification failed.', verified);
 }
 
 export async function verifyKnowledgeSyncRequestV5Async(request: KnowledgeSyncRequestV1, options: KnowledgeSyncMessageAsyncVerificationOptionsV1): Promise<void> {
@@ -123,8 +125,8 @@ export function verifyKnowledgeSyncResponseV5(request: KnowledgeSyncRequestV1, r
   if (typeof opts.resolveKey !== 'function' || typeof opts.verifySignature !== 'function') throw new Error('V5 sync response signature verification failed.');
   const key = copyNonDetachedBytes(opts.resolveKey(responseSnap.responder, responseSnap.algorithm, responseSnap.keyId));
   if (!key || key.length === 0) throw new Error('V5 sync response signature verification failed.');
-  const verified = opts.verifySignature(responseSnap.algorithm, key, syncResponsePayloadFromSnapshot(responseSnap), responseSnap.signature.slice());
-  if (verified !== true) throw new Error('V5 sync response signature verification failed.');
+  const verified: unknown = opts.verifySignature(responseSnap.algorithm, key, syncResponsePayloadFromSnapshot(responseSnap), responseSnap.signature.slice());
+  if (verified !== true) throw signatureError('V5 sync response signature verification failed.', verified);
 }
 
 export async function verifyKnowledgeSyncResponseV5Async(request: KnowledgeSyncRequestV1, response: KnowledgeSyncResponseV1, options: KnowledgeSyncMessageAsyncVerificationOptionsV1): Promise<void> {
@@ -322,10 +324,11 @@ function snapshotVerificationOptions<T extends KnowledgeSyncMessageVerificationO
   return {
     now: ownField(options, 'now'),
     expectedKeyringRoot: ownField(options, 'expectedKeyringRoot'),
-    resolveKey: ownField(options, 'resolveKey'),
-    verifySignature: ownField(options, 'verifySignature'),
+    resolveKey: callOnHost(ownField(options, 'resolveKey'), options),
+    verifySignature: callOnHost(ownField(options, 'verifySignature'), options),
   };
 }
+
 
 function syncRequestPayloadFromSnapshot(request: KnowledgeSyncRequestV1): Uint8Array {
   return canonicalCbor({

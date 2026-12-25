@@ -1,4 +1,4 @@
-use knolo_core_rust::{authority_envelope_root_v1, authority_keyring_root_v1, authority_session_root_v1, evaluate_knowledge_query_policy_v5, inspect_knowledge_image, inspect_knowledge_runtime_v5, inspect_knowledge_studio_management_v5, inspect_vqf_envelope, key_rotation_root_v1, mount_pack_from_bytes, migrate_v4_to_v5, mount_knowledge_image, query, query_knowledge_image_v5, sync_request_root_v1, sync_response_root_v1, sync_summary_root_v1, verify_knowledge_authority_envelope_v5, verify_knowledge_authority_envelope_with_keyring_root_v5, KnowledgeAuthorityEnvelopeV1, KnowledgeAuthorityKeyV1, KnowledgeAuthorityKeyringV1, KnowledgeKeyRotationRecordV1, KnowledgePolicyV1, QueryOptions};
+use knolo_core_rust::{authority_envelope_root_v1, authority_keyring_root_v1, authority_session_root_v1, evaluate_knowledge_query_policy_v5, inspect_knowledge_image, inspect_knowledge_runtime_v5, inspect_knowledge_studio_management_v5, inspect_vqf_envelope, key_rotation_root_v1, knowledge_policy_root_v5, mount_pack_from_bytes, migrate_v4_to_v5, mount_knowledge_image, query, query_knowledge_image_v5, sync_request_root_v1, sync_response_root_v1, sync_summary_root_v1, verify_knowledge_authority_envelope_v5, verify_knowledge_authority_envelope_with_keyring_root_v5, KnowledgeAuthorityEnvelopeV1, KnowledgeAuthorityKeyV1, KnowledgeAuthorityKeyringV1, KnowledgeKeyRotationRecordV1, KnowledgePolicyRuleV1, KnowledgePolicyV1, QueryOptions};
 
 fn build_test_pack_bytes() -> Vec<u8> {
     let meta = b"{\"version\":3,\"stats\":{\"docs\":2,\"blocks\":2,\"terms\":4,\"avgBlockLen\":2.5}}".to_vec();
@@ -62,6 +62,30 @@ fn lexical_query_returns_expected_rank() {
     assert!(hits[0].score > hits[1].score);
 }
 
+/// The lexicon is the one @knolo/core builds for these three passages. It keeps
+/// hyphens inside a term and lowercases every letter, not only ASCII.
+#[test]
+fn query_terms_match_the_typescript_lexicon() {
+    let mut bytes = Vec::new();
+    push_section(&mut bytes, br#"{"version":3,"stats":{"docs":3,"blocks":3,"terms":6}}"#);
+    push_section(&mut bytes, r#"[["send",1],["the",2],["follow-up",3],["state-of-the-art",4],["продажа",5],["дома",6]]"#.as_bytes());
+    let postings: Vec<u32> = (1..=6)
+        .flat_map(|term| [term, [1, 1, 1, 2, 3, 3][term as usize - 1], 1, 0, 0])
+        .collect();
+    bytes.extend_from_slice(&(postings.len() as u32).to_le_bytes());
+    for posting in postings {
+        bytes.extend_from_slice(&posting.to_le_bytes());
+    }
+    push_section(&mut bytes, r#"[{"text":"Send the follow-up","docId":"note","len":3},{"text":"State-of-the-art","docId":"setup","len":1},{"text":"ПРОДАЖА ДОМА","docId":"sale","len":2}]"#.as_bytes());
+
+    let pack = mount_pack_from_bytes(&bytes).expect("mount should succeed");
+    for (term, source) in [("Follow-up", "note"), ("state-of-the-art", "setup"), ("ПРОДАЖА", "sale")] {
+        let hits = query(&pack, term, QueryOptions::default());
+        let sources: Vec<_> = hits.iter().filter_map(|hit| hit.source.as_deref()).collect();
+        assert_eq!(sources, [source], "{term}");
+    }
+}
+
 #[test]
 fn namespace_filter_works() {
     let bytes = build_test_pack_bytes();
@@ -79,6 +103,32 @@ fn namespace_filter_works() {
 
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].namespace.as_deref(), Some("docs"));
+}
+
+/// `JSON.stringify` escapes line breaks, tabs, and backslashes. The state root is
+/// the one `migrateV4ToV5` in @knolo/core gives for the same bytes.
+#[test]
+fn legacy_block_text_decodes_json_escapes_like_typescript() {
+    let postings: [u32; 6] = [1, 1, 2, 4, 0, 0];
+    let blocks = r#"[{"text":"first line\nsecond line\tC:\\temp\\new \u0001 a\/b","heading":"Setup\r\nWindows \ud83d\ude00 \u00e9","docId":"docs\\setup.md","namespace":"team\\ops","len":9}]"#;
+    let mut bytes = Vec::new();
+    push_section(&mut bytes, br#"{"version":3,"stats":{"docs":1,"blocks":1,"terms":1}}"#);
+    push_section(&mut bytes, br#"[["line",1]]"#);
+    bytes.extend_from_slice(&(postings.len() as u32).to_le_bytes());
+    for posting in postings {
+        bytes.extend_from_slice(&posting.to_le_bytes());
+    }
+    push_section(&mut bytes, blocks.as_bytes());
+
+    let pack = mount_pack_from_bytes(&bytes).expect("mount should succeed");
+    assert_eq!(pack.blocks[0], "first line\nsecond line\tC:\\temp\\new \u{1} a/b");
+    assert_eq!(pack.headings[0].as_deref(), Some("Setup\r\nWindows \u{1F600} \u{E9}"));
+    assert_eq!(pack.doc_ids[0].as_deref(), Some("docs\\setup.md"));
+    let hits = query(&pack, "line", QueryOptions { namespace: Some(vec!["team\\ops".to_string()]), ..Default::default() });
+    assert_eq!(hits.len(), 1);
+
+    let migrated = migrate_v4_to_v5(&bytes).expect("migration should succeed");
+    assert_eq!(migrated.state_root, "sha256-1b2674371912f6dac2271b6f4d5860e7a73f6537e36eb387fa10642ff0bf900c");
 }
 
 #[test]
@@ -107,6 +157,23 @@ fn rejects_corrupted_v4_before_migration() {
     let last = corrupted.len() - 1;
     corrupted[last] ^= 0x01;
     assert!(migrate_v4_to_v5(&corrupted).is_err());
+}
+
+#[test]
+fn legacy_mount_names_newer_containers_instead_of_reporting_truncation() {
+    let v4 = include_bytes!("../../../conformance/packs/verified-v4.knolo");
+    let error = mount_pack_from_bytes(v4).expect_err("the legacy reader does not mount V4").to_string();
+    assert!(error.contains("V4") && error.contains("format: 3") && error.contains("migrate_v4_to_v5"), "{error}");
+
+    let migrated = migrate_v4_to_v5(v4).expect("the suggested migration works");
+    let error = mount_pack_from_bytes(&migrated.image).expect_err("the legacy reader does not mount V5").to_string();
+    assert!(error.contains("V5") && error.contains("mount_knowledge_image"), "{error}");
+    mount_knowledge_image(&migrated.image).expect("the suggested V5 mount works");
+
+    // A legacy pack that really is cut short keeps its own error.
+    let legacy = build_test_pack_bytes();
+    let error = mount_pack_from_bytes(&legacy[..legacy.len() - 1]).expect_err("truncated").to_string();
+    assert_eq!(error, "invalid pack: unexpected end-of-buffer");
 }
 
 #[test]
@@ -194,6 +261,16 @@ fn v5_eql_matches_shared_query_roots() {
 }
 
 #[test]
+fn v5_eql_finds_an_object_kind_with_capital_letters() {
+    let bytes = decode_base64(include_str!("../../../conformance/v5/knowledge-image-v5.fixture.base64"));
+    let mut image = mount_knowledge_image(&bytes).expect("shared V5 fixture should mount");
+    image.objects[0].kind = "Policy".into();
+    for (query, hits) in [("FROM Policy", 1), ("FROM policy", 1), ("FROM * WHERE kind = \"Policy\"", 1), ("FROM metadata", 0)] {
+        assert_eq!(query_knowledge_image_v5(&image, query).expect("V5 EQL should execute").hits.len(), hits, "{query}");
+    }
+}
+
+#[test]
 fn v5_policy_matches_shared_authorization_root() {
     let bytes = decode_base64(include_str!("../../../conformance/v5/knowledge-image-v5.fixture.base64"));
     let image = mount_knowledge_image(&bytes).expect("shared V5 fixture should mount");
@@ -202,6 +279,23 @@ fn v5_policy_matches_shared_authorization_root() {
     assert_eq!(authorization.policy_root, "sha256-92a33041498984ee8303a0862158a6624776418fd5b854fb293d66e63febee9f");
     assert_eq!(authorization.authorization_root, "sha256-df948ba76cacb47bdaf9ca02f4a52529747c9e4de91b9b9d04543a2ecb50e637");
     assert_eq!(authorization.decision, "deny");
+}
+
+#[test]
+fn v5_policy_rules_apply_to_a_kind_with_capital_letters() {
+    let bytes = decode_base64(include_str!("../../../conformance/v5/knowledge-image-v5.fixture.base64"));
+    let mut image = mount_knowledge_image(&bytes).expect("shared V5 fixture should mount");
+    let mut query_result = query_knowledge_image_v5(&image, "FROM metadata").expect("V5 EQL should execute");
+    query_result.hits[0].kind = "Secret".into();
+    for (default, effect, decision) in [("allow", "deny", "deny"), ("deny", "allow", "allow")] {
+        for kind in ["Secret", "secret"] {
+            let rule = KnowledgePolicyRuleV1 { effect: effect.into(), action: "query".into(), principal: None, kind: Some(kind.into()) };
+            let policy = KnowledgePolicyV1 { default: default.into(), rules: vec![rule] };
+            image.commit.policy_root = knowledge_policy_root_v5(&policy).expect("policy should be valid");
+            let authorization = evaluate_knowledge_query_policy_v5(&image, &query_result, &policy, "intern", "query").expect("policy should evaluate");
+            assert_eq!(authorization.decision, decision, "{effect} {kind}");
+        }
+    }
 }
 
 #[test]
@@ -221,6 +315,42 @@ fn v5_authority_envelope_root_and_injected_verifier_match() {
     let anchored_verified = verify_knowledge_authority_envelope_with_keyring_root_v5(&image, &query_result, &KnowledgePolicyV1 { default: "deny".into(), rules: Vec::new() }, &authorization, &anchored, 100, Some("sha256-100546c50640211880e55a9b4bbb8d45c5df1f126576eb18db39133805886182"), |_principal, _algorithm, _key_id| Some(vec![1]), |algorithm, key, _message, signature| algorithm == "test-v1" && key == [1] && signature == [7, 8]).expect("anchored verifier should accept");
     assert_eq!(anchored_verified.keyring_root.as_deref(), Some("sha256-100546c50640211880e55a9b4bbb8d45c5df1f126576eb18db39133805886182"));
     assert!(verify_knowledge_authority_envelope_with_keyring_root_v5(&image, &query_result, &KnowledgePolicyV1 { default: "deny".into(), rules: Vec::new() }, &authorization, &anchored, 100, Some("sha256-"), |_principal, _algorithm, _key_id| Some(vec![1]), |algorithm, key, _message, signature| algorithm == "test-v1" && key == [1] && signature == [7, 8]).is_err());
+}
+
+#[test]
+fn v5_eql_joins_and_ordering_match_shared_query_roots() {
+    let fixture = include_str!("../../../conformance/v5/query-joins-ordering-v1.fixture.json");
+    let bytes = decode_base64(include_str!("../../../conformance/v5/query-joins-ordering-v1.fixture.base64"));
+    let image = mount_knowledge_image(&bytes).expect("shared V5 fixture should mount");
+    assert!(fixture.contains(&image.state_root));
+    let expressions = fixture.lines().filter_map(|line| line.trim().strip_prefix("\"expression\": \"")?.strip_suffix("\","));
+    let mut count = 0;
+    for expression in expressions {
+        let expression = expression.replace("\\\"", "\"");
+        let result = query_knowledge_image_v5(&image, &expression).expect("V5 EQL should execute");
+        let roots = format!("\"planRoot\": \"{}\",\n      \"resultRoot\": \"{}\"", result.plan_root, result.result_root);
+        assert!(fixture.contains(&roots), "{expression}");
+        count += 1;
+    }
+    assert_eq!(count, 7);
+}
+
+#[test]
+fn v5_eql_joins_report_the_joined_objects_and_reject_bad_clauses() {
+    let bytes = decode_base64(include_str!("../../../conformance/v5/query-joins-ordering-v1.fixture.base64"));
+    let image = mount_knowledge_image(&bytes).expect("shared V5 fixture should mount");
+    let text = |id: &str| String::from_utf8(image.objects.iter().find(|object| object.id == id).unwrap().bytes.clone()).unwrap();
+    let query = "FROM order JOIN customer ON meta.customer = meta.customer ORDER BY meta.amount DESC LIMIT 2";
+    let result = query_knowledge_image_v5(&image, query).expect("V5 EQL should execute");
+    let hits = result.hits.iter().map(|hit| (text(&hit.object_id), hit.joined_object_ids.iter().map(|id| text(id)).collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(hits, vec![
+        ("One table.".to_string(), vec!["Contract of Apfel AG.".to_string()]),
+        ("Two chairs. A refund is open.".to_string(), vec!["Contract of Aerger GmbH.".to_string()]),
+    ]);
+    let five_joins = format!("FROM order{}", " JOIN * ON id = id".repeat(5));
+    for query in ["FROM order JOIN customer", "FROM order JOIN customer ON meta.customer", "FROM order JOIN customer ON meta.customer = \"c-1\"", "FROM order JOIN customer ON text = id", "FROM order ORDER meta.amount", "FROM order ORDER BY", "FROM order ORDER BY amount", "FROM order LIMIT 2 ORDER BY id", &five_joins] {
+        assert!(query_knowledge_image_v5(&image, query).is_err(), "{query}");
+    }
 }
 
 #[test]

@@ -65,6 +65,8 @@ command does not call a model and does not download an image.
 `knolo research verify <image>` re-checks those stored records.
 `--cited` supplies the cited bytes. Without them, digest mode says the
 bytes were not supplied. `--require-material` fails when they are missing.
+The image policy allows `query` and `read` of the packed files for principal
+`research:reader`. The guide shows the policy file that `knolo mount add` needs.
 `examples/skills/research-and-cite` and `examples/skills/share-findings`
 install with `knolo skill install`. See
 [Research packs](../../docs/guides/research-packs.md).
@@ -157,10 +159,12 @@ knolo login --token kno_…
 # write requests use: Authorization: Bearer kno_…
 ```
 
-`knolo publish` asks Hub for a Blob PUT grant with the dashboard token, PUTs
-bytes to that grant URL, then completes with the public pack URL from the PUT
-response. A `kno_…` token is the only credential. Do not set
-`PACKS_READ_WRITE_TOKEN` — that is Hub’s store secret, not a publisher token.
+`knolo publish` first checks that the file is a V4 or V5 Knowledge Image and
+refuses any other file before the first request. It then asks Hub for a Blob
+PUT grant with the dashboard token, PUTs bytes to that grant URL, then
+completes with the public pack URL from the PUT response. A `kno_…` token is
+the only credential. Do not set `PACKS_READ_WRITE_TOKEN` — that is Hub’s store
+secret, not a publisher token.
 
 ```bash
 knolo login --token kno_…
@@ -221,7 +225,7 @@ directory for an offline catalog.
 knolo skill init refund-policy
 knolo skill check refund-policy
 knolo skill pack refund-policy --out dist/refund-policy.knolo-skill
-knolo skill publish dist/refund-policy.knolo-skill
+knolo skill publish dist/refund-policy.knolo-skill --category business
 knolo skill install acme/refund-policy
 knolo skill publish dist/refund-policy.knolo-skill --hub ./catalog
 knolo skill install refund-policy --hub ./catalog --dir ./skills
@@ -307,6 +311,22 @@ Indexes your configured content and outputs:
 dist/knowledge.knolo
 ```
 
+A file is one block of the pack, and a search returns whole blocks. For longer
+Markdown files, add `"split": "headings"` to the source in `knolo.config.json`:
+
+```json
+{
+  "version": 1,
+  "sources": [{ "name": "docs", "path": "./docs", "split": "headings" }],
+  "output": { "path": "./dist/knowledge.knolo" }
+}
+```
+
+Each section is then a block of its own. Its title is the path of headings,
+such as `Returns > Refunds`, and its source has the anchor of the heading, such
+as `docs/returns.md#refunds`. Only headings that start with `#` begin a section.
+`.txt` and `.json` files stay whole.
+
 Artifact workflows:
 
 ```bash
@@ -317,6 +337,10 @@ knolo query "billing policy" --receipt receipt.json --json
 knolo explain receipt.json --pack dist/knowledge.knolo
 knolo diff old.knolo new.knolo
 ```
+
+The snippet of a hit is the part of the document with the most words of the
+question, up to 200 characters. `--json` puts the same parts into
+`contextPatch`.
 
 `knolo build` produces a V4 pack, so its natural-language query and receipt
 contract applies to that artifact. V5 images are verified Knowledge Images and
@@ -347,6 +371,34 @@ These commands verify the V5 image and optional state-root-bound runtime
 artifacts before printing deterministic diagnostics. The `studio` variant
 prints the KIP-0026 read-only management snapshot with artifact-panel
 availability and a management root. All variants are read-only.
+
+### Give Your Files to an Agent
+
+```bash
+knolo build --mcp
+```
+
+This builds the pack as above. It also writes three files next to it:
+
+- `knowledge.v5`: a V5 image of the same files, cut into passages of up to
+  1,600 bytes. Each passage starts with its file, its lines, and its headings,
+  so that an agent can cite the place.
+- `knowledge.policy.json`: the policy of the image. It lets the principal
+  `docs:reader` search and read.
+- `knolo-mcp.json`: the config of the [MCP server](../mcp/README.md) with the
+  pins of the image. The paths in it are absolute. The server writes a receipt
+  of each search to `knolo-receipts/` in the same folder.
+
+The command prints the line that starts the server. For Claude Code:
+
+```bash
+claude mcp add knolo -- npx -y @knolo/mcp --config /absolute/dist/knolo-mcp.json
+```
+
+Run `knolo build --mcp` again after a change. It updates the pins and keeps your
+other settings, and a running server loads the new image at the next call.
+Everything in the source folders becomes readable for the agent. The build does
+not look for secrets.
 
 ### ICP Canister Workflow (LIVE)
 
@@ -384,25 +436,49 @@ These commands stay local-first:
 
 ## 📁 Expected Project Structure
 
-Example:
+`knolo init` creates this:
 
 ```
-/knowledge
-  mobile.json
-  backend.json
-knolo.config.ts
+my-project/
+  docs/
+    hello.md
+  knolo.config.json
 ```
+
+`knolo build` reads `knolo.config.json` in the current folder and writes the
+pack to `dist/knowledge.knolo`.
 
 ---
 
-## ⚙️ knolo.config.ts Example
+## ⚙️ knolo.config.json Example
 
-```ts
-export default {
-  input: './knowledge',
-  output: './dist/knowledge.knolo',
-};
+```json
+{
+  "version": 1,
+  "sources": [
+    {
+      "name": "docs",
+      "path": "./docs"
+    }
+  ],
+  "output": {
+    "path": "./dist/knowledge.knolo"
+  },
+  "query": {
+    "topK": 5
+  }
+}
 ```
+
+| Field            | Meaning                                                                                                     |
+| ---------------- | ----------------------------------------------------------------------------------------------------------- |
+| `version`        | Always `1`.                                                                                                 |
+| `sources[].name` | Name of the source. It is also the namespace of its documents. `knolo add <name> <path>` writes this entry. |
+| `sources[].path` | A file or a folder with `.md`, `.txt`, or `.json` files. Subfolders are read too.                           |
+| `output.path`    | Where `knolo build` writes the pack.                                                                        |
+| `query.topK`     | Number of hits of `knolo query` when `--k` is absent. Optional, 5 by default.                               |
+
+Paths start at the current folder. The CLI does not read a `knolo.config.ts`.
 
 ---
 
@@ -415,12 +491,20 @@ export default {
 - Validates agent registry
 - Generates compact `.knolo` bundle
 
+`knolo build` and `knolo icp build-pack` read source files as UTF-8, or as
+UTF-16 when the file starts with a byte order mark. In any other encoding,
+unreadable characters are replaced and a warning names the file.
+
 `knolo build` (V4) and `knolo icp build-pack` (V3) sort relative document
 IDs by their UTF-8 bytes with `/` as the path separator. This keeps block
 IDs and the order of tied search hits independent of the build machine's
 locale. Case and Unicode spelling are preserved. Existing packs remain
 readable. A rebuild can change the byte digest if the old locale sorted
 those files differently.
+
+A source folder is read with its subfolders, except `node_modules`, `dist`,
+`.git`, `.dfx`, `.cargo-target`, and Python virtual environments (folders
+with a `pyvenv.cfg` file).
 
 ---
 

@@ -14,6 +14,7 @@ import {
   createCortexDossier,
   createCortexSession,
   explainCortexAnswer,
+  runCortexRetrievalRound,
   verifyCortexAnswer,
   verifyCortexDossier,
 } from '../dist/cortex/index.js';
@@ -191,6 +192,48 @@ test('V5 search replays resultRoot', async () => {
   assert.equal(verified.ok, true, verified.message);
 });
 
+test('V5 rounds do not search for the punctuation of a question', async () => {
+  const image = createKnowledgeImageV5({
+    actor: 'cortex-test',
+    sequence: 1,
+    objects: [
+      { kind: 'chunk', bytes: encoder.encode('A customer may cancel within 30 days.'), meta: { source: 'a.txt' } },
+      { kind: 'chunk', bytes: encoder.encode('Can a customer cancel? Yes.'), meta: { source: 'b.txt' } },
+      { kind: 'chunk', bytes: encoder.encode('Install node.js first.'), meta: { source: 'c.txt' } },
+      { kind: 'chunk', bytes: encoder.encode('A node runs js.'), meta: { source: 'd.txt' } },
+    ],
+  });
+  const session = await createCortexSession({ image: image.bytes });
+  const sourcesFor = async (question) => {
+    const trace = await askCortex(session, { question, mode: 'find_relevant' });
+    assert.equal(trace.question, question);
+    const verified = await verifyCortexAnswer({ image: image.bytes, question, result: trace });
+    assert.equal(verified.ok, true, verified.message);
+    return trace.selectedEvidence.map((item) => item.source).sort();
+  };
+  for (const question of ['customer cancel', 'customer cancel?', 'customer, cancel.', '\u201ccustomer\u201d (cancel)', 'customer cancel\uff1f']) {
+    assert.deepEqual(await sourcesFor(question), ['a.txt', 'b.txt'], question);
+  }
+  // Marks inside a word still count.
+  assert.deepEqual(await sourcesFor('node.js?'), ['c.txt']);
+
+  const round = await runCortexRetrievalRound(session, { query: 'customer cancel?' });
+  assert.equal(round.query, 'customer cancel');
+  assert.equal(round.lexicalHitIds.length, 2);
+
+  // A host retriever still gets the question as written.
+  const queries = [];
+  const hosted = await createCortexSession({
+    image: image.bytes,
+    retriever: ({ query }) => {
+      queries.push(query);
+      return { hits: [] };
+    },
+  });
+  await askCortex(hosted, { question: 'customer cancel?', mode: 'find_relevant' });
+  assert.deepEqual(queries, ['customer cancel?']);
+});
+
 test('prove_or_abstain cites KAR and does not call a gap false', async () => {
   const dir = path.resolve(here, '../../../examples/kar-v6/contracts');
   const image = readFileSync(path.join(dir, 'knowledge.knolo'));
@@ -225,6 +268,107 @@ test('prove_or_abstain cites KAR and does not call a gap false', async () => {
   assert.equal(coverage.answer.status === 'PARTIAL' || coverage.answer.status === 'INSUFFICIENT_EVIDENCE', true);
   assert.equal(coverage.answer.gaps.some((gap) => gap.reason === 'UNSATISFIED_EVIDENCE_REQUIREMENTS'), true);
   assert.equal(coverage.answer.text, '');
+});
+
+test('a subquestion is skipped only when it repeats an earlier search', async () => {
+  const chunk = (text, source) => ({
+    kind: 'chunk',
+    bytes: encoder.encode(text),
+    meta: { source },
+  });
+  const image = createKnowledgeImageV5({
+    actor: 'cortex-test',
+    sequence: 1,
+    objects: [
+      chunk('C++ keeps a vtable per class.', 'cpp.md'),
+      chunk('C# keeps metadata in an assembly.', 'csharp.md'),
+      chunk('Click resume to go on.', 'ui.md'),
+      chunk('The r\u00e9sum\u00e9 is kept for two years.', 'hr.md'),
+    ],
+  }).bytes;
+  const planned = async (bytes, subquestions, options = {}) => {
+    const session = await createCortexSession({
+      image: bytes,
+      ...options,
+      model: { planQuestion: () => ({ subquestions }) },
+    });
+    const trace = await askCortex(session, {
+      question: 'Compare them.',
+      mode: 'coverage_review',
+    });
+    const verified = await verifyCortexAnswer({
+      image: bytes,
+      question: trace.question,
+      result: trace,
+      ...options,
+    });
+    assert.equal(verified.ok, true, verified.message);
+    return trace;
+  };
+
+  // V5 search keeps signs and accents, so these are different searches.
+  const languages = await planned(image, [
+    'C++ keeps',
+    'C# keeps',
+    'c++  KEEPS',
+  ]);
+  assert.deepEqual(
+    languages.rounds.map((round) => round.query),
+    ['C++ keeps', 'C# keeps']
+  );
+  assert.deepEqual(
+    languages.selectedEvidence.map((item) => item.source).sort(),
+    ['cpp.md', 'csharp.md']
+  );
+  const words = await planned(image, ['resume', 'r\u00e9sum\u00e9']);
+  assert.deepEqual(words.selectedEvidence.map((item) => item.source).sort(), [
+    'hr.md',
+    'ui.md',
+  ]);
+  const missing = await planned(image, ['C++ keeps', 'C$ keeps']);
+  assert.equal(missing.answer.status, 'PARTIAL');
+  assert.deepEqual(missing.answer.gaps, [
+    { subquestion: 'C$ keeps', reason: 'no-evidence' },
+  ]);
+
+  // A refined query that only adds an accent is new as well.
+  const refining = await createCortexSession({
+    image,
+    model: { refineQuery: () => ({ query: 'r\u00e9sum\u00e9' }) },
+  });
+  const refined = await askCortex(refining, { question: 'resume' });
+  assert.deepEqual(
+    refined.rounds.map((round) => round.query),
+    ['resume', 'r\u00e9sum\u00e9']
+  );
+
+  // A host retriever gets the query as written.
+  const queries = [];
+  const retriever = ({ query }) => {
+    queries.push(query);
+    return { hits: [] };
+  };
+  const hosted = await planned(image, ['C++', 'C#'], { retriever });
+  assert.equal(hosted.rounds.length, 2);
+  assert.deepEqual(queries, ['C++', 'C#', 'C++', 'C#']);
+
+  // A V4 pack folds signs and accents but honours a quoted phrase.
+  const pack = await buildPack([
+    { id: 'loose', text: 'The policy says a refund takes ten days.' },
+    { id: 'exact', text: 'Our refund policy is short.' },
+  ]);
+  const phrases = await planned(pack, [
+    '"refund policy"',
+    'refund policy',
+    'Refund, policy!',
+  ]);
+  assert.deepEqual(
+    phrases.rounds.map((round) => [round.query, round.lexicalHitIds.length]),
+    [
+      ['"refund policy"', 1],
+      ['refund policy', 2],
+    ]
+  );
 });
 
 test('verification rejects evidence that no replayed round selected', async () => {
@@ -270,6 +414,42 @@ test('planned subquestions continue after a round adds no evidence', async () =>
   const answered = await askCortex(session, { question: 'cover the inspections', mode: 'evidence_answer' });
   assert.deepEqual(answered.rounds.map((round) => round.query), ['zebra habitat', 'valve inspection', 'zzzz absent token', 'pump failed']);
   assert.equal(answered.rounds[3].lexicalHitIds.length > 0, true);
+});
+
+test('refineQuery learns which subquestions found nothing and which queries ran', async () => {
+  const bytes = await buildPack([
+    { id: 'refund', text: 'Refunds are paid within 14 days.' },
+    { id: 'cover', text: 'The guarantee covers the café machine for two years.' },
+  ]);
+  const question = 'Refunds within 14 days?';
+  const inputs = [];
+  const session = await createCortexSession({
+    image: bytes,
+    model: {
+      planQuestion: () => ({ subquestions: ['Warranty length?', question] }),
+      refineQuery(input) {
+        inputs.push(input);
+        // Reword a subquestion that found nothing, as a host model would.
+        const missed = input.gaps.some((gap) => gap.subquestion === 'Warranty length?');
+        return { query: missed ? ' Café guarantee? ' : '', reason: 'reword' };
+      },
+    },
+  });
+  const trace = await askCortex(session, { question });
+  const gaps = [{ subquestion: 'Warranty length?', reason: 'no-evidence' }];
+  assert.deepEqual(inputs, [
+    { question, gaps, previousQueries: ['Warranty length?', question] },
+    { question, gaps, previousQueries: ['Warranty length?', question, 'Café guarantee?'] },
+  ]);
+  assert.deepEqual(
+    trace.rounds.map((round) => [round.query, round.lexicalHitIds.length]),
+    [
+      ['Warranty length?', 0],
+      [question, 1],
+      ['Café guarantee?', 1],
+    ]
+  );
+  assert.equal((await verifyCortexAnswer({ image: bytes, question, result: trace })).ok, true);
 });
 
 test('dossier roots fail closed when the body changes', async () => {

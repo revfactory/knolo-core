@@ -1,3 +1,4 @@
+import { storeFileError } from './store_file.node.js';
 import {
   closeSync,
   constants as fsConstants,
@@ -5,11 +6,10 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
-import { writeFileDurablySync } from './durable_write.node.js';
+import { removeFileSync, writeFileDurablySync } from './durable_write.node.js';
 import {
   mountKnowledgeImageV5,
   type KnowledgeImageV5,
@@ -22,14 +22,16 @@ import {
   type KnowledgeQueryIndexV1,
 } from './knowledge_query_index_v5.js';
 import {
-  appendKnowledgeQueryHistoryV5,
+  appendToOwnedKnowledgeQueryHistoryV5,
   createKnowledgeQueryHistoryV5,
   deserializeKnowledgeQueryHistoryV1,
+  encodeOwnedKnowledgeQueryHistoryV1,
   serializeKnowledgeQueryHistoryV1,
   verifyKnowledgeQueryHistoryV5,
   type KnowledgeQueryHistoryV1,
 } from './knowledge_query_history_v5.js';
 import type { KnowledgeQueryResultV1 } from './knowledge_query_v5.js';
+import { bindFilePath } from './store_path.node.js';
 
 export class DurableKnowledgeQueryIndexStoreV5 {
   private closed = false;
@@ -44,6 +46,7 @@ export class DurableKnowledgeQueryIndexStoreV5 {
     initial?: KnowledgeQueryIndexV1
   ): DurableKnowledgeQueryIndexStoreV5 {
     validateStoreFilePath(filePath, 'V5 durable query index store');
+    filePath = bindFilePath(filePath);
     const image = resolveKnowledgeImage(imageInput);
     const lockPath = acquireLock(filePath);
     try {
@@ -52,12 +55,20 @@ export class DurableKnowledgeQueryIndexStoreV5 {
         'V5 durable query index store'
       );
       const index = deserializeKnowledgeQueryIndexV1(bytes);
-      verifyKnowledgeQueryIndexV5(image, index);
-      return new DurableKnowledgeQueryIndexStoreV5(filePath, index);
+      const store = new DurableKnowledgeQueryIndexStoreV5(filePath, index);
+      // An intact index of another state root means the image changed while the
+      // store was closed: rebuild it, as refresh() does while the store is open.
+      if (index.stateRoot !== image.stateRoot) store.refresh(image);
+      else verifyKnowledgeQueryIndexV5(image, index);
+      return store;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         releaseLockQuietly(lockPath);
-        throw error;
+        throw storeFileError(
+          error,
+          'V5 durable query index store',
+          filePath
+        );
       }
       try {
         const raw = initial ?? createKnowledgeQueryIndexV5(image);
@@ -97,7 +108,7 @@ export class DurableKnowledgeQueryIndexStoreV5 {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    rmSync(`${this.filePath}.lock`, { force: true });
+    removeFileSync(`${this.filePath}.lock`);
   }
 
   private persist(index: KnowledgeQueryIndexV1): void {
@@ -110,6 +121,9 @@ export class DurableKnowledgeQueryIndexStoreV5 {
 
 export class DurableKnowledgeQueryHistoryStoreV5 {
   private closed = false;
+  // `current` is verified when the store opens, each later entry when it is
+  // appended, and callers only get verified copies, so an append does not verify
+  // the stored entries before it adds one and again before it writes the file.
   private constructor(
     private readonly filePath: string,
     private current: KnowledgeQueryHistoryV1
@@ -120,6 +134,7 @@ export class DurableKnowledgeQueryHistoryStoreV5 {
     initial?: KnowledgeQueryHistoryV1
   ): DurableKnowledgeQueryHistoryStoreV5 {
     validateStoreFilePath(filePath, 'V5 durable query history store');
+    filePath = bindFilePath(filePath);
     const lockPath = acquireLock(filePath);
     try {
       const bytes = readRegularFileSync(
@@ -131,7 +146,11 @@ export class DurableKnowledgeQueryHistoryStoreV5 {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         releaseLockQuietly(lockPath);
-        throw error;
+        throw storeFileError(
+          error,
+          'V5 durable query history store',
+          filePath
+        );
       }
       try {
         const raw = initial ?? createKnowledgeQueryHistoryV5();
@@ -152,7 +171,9 @@ export class DurableKnowledgeQueryHistoryStoreV5 {
 
   snapshot(): KnowledgeQueryHistoryV1 {
     this.assertOpen();
-    return cloneHistory(this.current);
+    return deserializeKnowledgeQueryHistoryV1(
+      encodeOwnedKnowledgeQueryHistoryV1(this.current)
+    );
   }
   get historyRoot(): string {
     this.assertOpen();
@@ -161,22 +182,26 @@ export class DurableKnowledgeQueryHistoryStoreV5 {
 
   append(result: KnowledgeQueryResultV1, at: number): KnowledgeQueryHistoryV1 {
     this.assertOpen();
-    const next = appendKnowledgeQueryHistoryV5(this.current, result, at);
-    this.persist(next);
+    const next = appendToOwnedKnowledgeQueryHistoryV5(this.current, result, at);
+    const bytes = encodeOwnedKnowledgeQueryHistoryV1(next);
+    // Reading the copy to return verifies the whole history before it is written.
+    const copy = deserializeKnowledgeQueryHistoryV1(bytes);
+    this.assertOpen();
+    writeFileDurablySync(this.filePath, bytes);
     this.current = next;
-    return this.snapshot();
+    return copy;
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    rmSync(`${this.filePath}.lock`, { force: true });
+    removeFileSync(`${this.filePath}.lock`);
   }
 
   private persist(history: KnowledgeQueryHistoryV1): void {
     writeFileDurablySync(
       this.filePath,
-      serializeKnowledgeQueryHistoryV1(history)
+      encodeOwnedKnowledgeQueryHistoryV1(history)
     );
   }
   private assertOpen(): void {
@@ -221,7 +246,9 @@ function acquireLock(filePath: string): string {
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(`V5 query store is already locked: ${filePath}.`);
+      throw new Error(
+        `V5 query store is already locked: ${filePath}. The lock file ${lockPath} names the process that opened the store. Delete it only if that process ended without closing the store.`
+      );
     }
     if (created) releaseLockQuietly(lockPath);
     throw error;
@@ -231,7 +258,7 @@ function acquireLock(filePath: string): string {
 
 function releaseLockQuietly(lockPath: string): void {
   try {
-    rmSync(lockPath, { force: true });
+    removeFileSync(lockPath);
   } catch {
     // Preserve the original failure.
   }

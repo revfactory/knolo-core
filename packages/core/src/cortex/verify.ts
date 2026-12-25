@@ -9,7 +9,7 @@ import {
 } from './snapshot.js';
 import type { CortexTraceV1, CortexVerification } from './types.js';
 import { validateCortexTrace } from './validate.js';
-import { replayHashBeforeSortedPlans } from './replay_compat.js';
+import { isReplayHashOfEarlierCore } from './replay_compat.js';
 import { retrieveHits, type CortexRetrieval } from './retrieve.js';
 import { PROMISE_THEN } from '../utils/promise_then.js';
 
@@ -86,17 +86,23 @@ export async function verifyCortexAnswer(input: {
       return { ok: false, code: 'CORTEX_KAR_UNBOUND', message: 'KAR references require the graph.' };
     }
     const selected = new Map<string, { score: number; excerpt: string; sourceDigest: string; source?: string }>();
+    const previous: Array<[CortexRetrieval, CortexTraceV1['rounds'][number]]> = [];
+    let earlierCore = false;
     for (const round of trace.rounds) {
-      const retrieved = await retrieveHits(session.mounted, trace.policy, round.query, retriever, queryEmbedding);
+      const retrieved = await retrieveHits(session.mounted, trace.policy, round.query, retriever, queryEmbedding, true);
       const ids = retrieved.hits.map((hit) => hit.id);
-      if (ids.join('\u0001') !== round.lexicalHitIds.join('\u0001') || !sameReceipt(retrieved, round.queryReceipt)) {
+      let replay = !earlierCore && replays(ids, retrieved, round) ? retrieved : undefined;
+      if (!replay) {
+        // One core wrote the whole trace, so the rounds before this one need the earlier order too.
+        earlierCore ||= previous.every((item) => replayOfEarlierCore(...item) !== undefined);
+        if (earlierCore) replay = replayOfEarlierCore(retrieved, round);
+      }
+      previous.push([retrieved, round]);
+      if (!replay) {
         return { ok: false, code: 'CORTEX_RECEIPT_MISMATCH', message: `Retrieval round ${round.round} does not replay.` };
       }
-      const hits = new Map(retrieved.hits.map((hit) => [hit.id, hit]));
+      const hits = new Map(replay.hits.map((hit) => [hit.id, hit]));
       for (const id of round.selectedIds) {
-        if (!sameStringList(ids, round.lexicalHitIds)) {
-          return { ok: false, code: 'CORTEX_RECEIPT_MISMATCH', message: `Retrieval round ${round.round} does not replay.` };
-        }
         const hit = hits.get(id);
         if (!hit) {
           return { ok: false, code: 'CORTEX_EVIDENCE_UNBOUND', message: `Selected id ${id} was not retrieved in round ${round.round}.` };
@@ -143,8 +149,24 @@ function sameImage(actual: CortexTraceV1['image'], expected: CortexTraceV1['imag
     && actual.knowledgeRoot === expected.knowledgeRoot;
 }
 
+function replays(
+  ids: readonly string[],
+  retrieved: CortexRetrieval,
+  round: CortexTraceV1['rounds'][number]
+): boolean {
+  return sameStringList(ids, round.lexicalHitIds) && sameReceipt(retrieved, round.queryReceipt);
+}
+
+function replayOfEarlierCore(
+  retrieved: CortexRetrieval,
+  round: CortexTraceV1['rounds'][number]
+): CortexRetrieval | undefined {
+  const earlier = retrieved.earlier ? retrieved.earlier() : retrieved;
+  return replays(earlier.hits.map((hit) => hit.id), earlier, round) ? earlier : undefined;
+}
+
 function sameReceipt(
-  { receipt: actual, v4Receipt }: CortexRetrieval,
+  { receipt: actual, v4Receipt, query }: CortexRetrieval,
   expected: CortexTraceV1['rounds'][number]['queryReceipt']
 ): boolean {
   // Compare fields directly: JSON.stringify would honour a toJSON supplied by
@@ -162,10 +184,11 @@ function sameReceipt(
     return (
       expected.kind === 'v4-receipt' &&
       actual.packDigest === expected.packDigest &&
-      // Core 6.2.6 and earlier wrote another replay hash for the same receipt.
+      // Core 6.2.7 and earlier wrote other replay hashes for the same retrieval.
       (actual.replayHash === expected.replayHash ||
         (v4Receipt !== undefined &&
-          replayHashBeforeSortedPlans(v4Receipt) === expected.replayHash))
+          query !== undefined &&
+          isReplayHashOfEarlierCore(expected.replayHash, v4Receipt, query)))
     );
   }
   if (actual.kind === 'v5-result') {

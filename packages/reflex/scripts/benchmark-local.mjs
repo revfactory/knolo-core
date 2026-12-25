@@ -63,7 +63,11 @@ const datasetKind = Array.isArray(rawDataset)
 const taskType = Array.isArray(rawDataset)
   ? 'support-response'
   : (rawDataset?.taskType ?? 'support-response');
-const intentLabels = [...new Set(rawTasks.map((task) => task.family))].sort();
+// A review can approve an intent that differs from the task family, so the
+// labels must come from the intents that the judge expects.
+const intentLabels = [
+  ...new Set(rawTasks.map((task) => task.expectedIntent ?? task.family)),
+].sort();
 const taskLimit = parseInteger(process.env.REFLEX_TASK_LIMIT, 0);
 const splitPlan = assignReflexBenchmarkSplitsV1(
   taskLimit ? rawTasks.slice(0, taskLimit) : rawTasks
@@ -229,7 +233,7 @@ if (!dryRun) {
           process.env.REFLEX_VALIDATE_OUTPUT === '1' &&
           variant.session !== null &&
           (result.output === undefined ||
-            !validateReflexOutputV1(result.output, {
+            !validateReflexOutputV1(structuredOutput(result.output), {
               schema: selection.outputSchema,
             }).valid);
         observations.push({
@@ -499,14 +503,25 @@ function slugify(value) {
 }
 
 function extractIntent(output) {
+  const intent = parseJsonText(output)?.value?.intent;
+  return typeof intent === 'string' ? intent : null;
+}
+
+// The Ollama adapter returns the model text, while an output schema describes
+// the JSON value in that text. Text that is not JSON is checked as it is.
+function structuredOutput(output) {
+  const parsed = parseJsonText(output);
+  return parsed ? parsed.value : output;
+}
+
+function parseJsonText(output) {
   const trimmed = output.trim();
   const candidates = [trimmed];
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu);
   if (fenced) candidates.push(fenced[1]);
   for (const candidate of candidates) {
     try {
-      const parsed = JSON.parse(candidate);
-      if (typeof parsed?.intent === 'string') return parsed.intent;
+      return { value: JSON.parse(candidate) };
     } catch {
       continue;
     }

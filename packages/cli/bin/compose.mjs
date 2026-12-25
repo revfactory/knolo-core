@@ -14,7 +14,6 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -22,6 +21,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadCoreModule } from './load-core.mjs';
 import { KAR_CLI_MAX_IMAGE_BYTES, KAR_CLI_MAX_TEXT_BYTES, readBounded, readBoundedJson } from './kar-limits.mjs';
+import { removeTempDir } from './remove-temp-dir.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -157,13 +157,17 @@ async function composeCreate(flags) {
     throw new Error('members file must be composition-members-1.');
   }
   const host = readHost(flags, availability);
-  const prepared = membersFile.members.map((entry) => readMember(entry, availability));
+  const membersDir = path.dirname(resolve(flags.members));
+  const prepared = membersFile.members.map((entry) => readMember(entry, availability, membersDir));
   try {
+    for (const item of prepared) {
+      if (item.directory) Object.assign(item, readChildBundle(api, item.directory, item.record));
+    }
     bindSidecars(api, host, prepared);
   } catch (error) {
     return failClosed(error);
   }
-  const domainPackRoot = prepared.some((item) => item.kind === 'domain-pack' && item.files) ? await domainResolver() : undefined;
+  const domainPackRoot = hasDomainFiles(materialMap(prepared)) ? await domainResolver() : undefined;
   let created;
   try {
     created = api.createCompositionRecord({
@@ -244,11 +248,10 @@ async function verifyDirectory(flags, directory) {
   const members = {};
   const parsed = api.parseCompositionRecord(record);
   for (const member of parsed.members) {
-    const loaded = loadMemberBytes(dir, bundle, member, overrides);
+    const loaded = loadMemberBytes(api, dir, bundle, member, overrides);
     if (loaded) members[member.alias] = loaded;
   }
-  const needsDomain = Object.values(members).some((item) => item && 'files' in item);
-  const domainPackRoot = needsDomain ? await domainResolver() : undefined;
+  const domainPackRoot = hasDomainFiles(members) ? await domainResolver() : undefined;
   const verdict = api.verifyCompositionRecord(record, {
     ...(hostBytes ? { hostBytes } : {}),
     members,
@@ -292,7 +295,7 @@ async function composeQuery(flags) {
   const hostBytes = bundle?.host ? readBundleFile(dir, bundle, bundle.host.path) : undefined;
   const members = {};
   for (const member of parsed.members) {
-    const loaded = loadMemberBytes(dir, bundle, member, new Map());
+    const loaded = loadMemberBytes(api, dir, bundle, member, new Map());
     if (loaded) members[member.alias] = loaded;
   }
   let session;
@@ -300,7 +303,7 @@ async function composeQuery(flags) {
     session = api.openComposedSession(record, {
       ...(hostBytes ? { hostBytes } : {}),
       members,
-      ...(Object.values(members).some((item) => item && 'files' in item) ? { domainPackRoot: await domainResolver() } : {}),
+      ...(hasDomainFiles(members) ? { domainPackRoot: await domainResolver() } : {}),
       karBinder: api.karCompositionBinder,
     });
   } catch (error) {
@@ -441,18 +444,28 @@ function readHost(flags, availability) {
   };
 }
 
-function readMember(entry, availability) {
+// A relative member path belongs to the members file, so the command gives the
+// same result from any directory. A path that exists only under the current
+// directory still works for files written against the earlier behavior.
+function memberPath(file, membersDir) {
+  if (typeof file !== 'string') return file;
+  const beside = path.resolve(membersDir, file);
+  return !pathOccupied(beside) && pathOccupied(resolve(file)) ? resolve(file) : beside;
+}
+
+function readMember(entry, availability, membersDir) {
   if (!entry || typeof entry.alias !== 'string' || typeof entry.kind !== 'string') throw new Error('Each member needs alias and kind.');
   const input = { alias: entry.alias, kind: entry.kind };
   if (availability === 'digest' && !entry.path) return { alias: entry.alias, kind: entry.kind, input: { ...input, ...digestFields(entry) } };
   if (!entry.path) throw new Error(`Member ${entry.alias} needs path.`);
+  const file = memberPath(entry.path, membersDir);
   if (entry.kind === 'domain-pack') {
-    const files = readDomainFiles(entry.path);
+    const files = readDomainFiles(file);
     return { alias: entry.alias, kind: entry.kind, files, input: { ...input, files } };
   }
   if (entry.kind === 'excerpt') {
-    const excerpt = readBoundedJson(entry.path);
-    const parentBytes = entry.parent ? readBounded(entry.parent, KAR_CLI_MAX_IMAGE_BYTES) : undefined;
+    const excerpt = readBoundedJson(file);
+    const parentBytes = entry.parent ? readBounded(memberPath(entry.parent, membersDir), KAR_CLI_MAX_IMAGE_BYTES) : undefined;
     return {
       alias: entry.alias,
       kind: entry.kind,
@@ -469,15 +482,15 @@ function readMember(entry, availability) {
     };
   }
   if (entry.kind === 'composition') {
-    const directory = resolve(entry.path);
+    const directory = resolve(file);
     const directoryRecord = existsSync(path.join(directory, 'composition.json'));
     const nestedPath = directoryRecord ? path.join(directory, 'composition.json') : directory;
     const nested = readBoundedJson(nestedPath);
     const hostFile = directoryRecord ? path.join(directory, 'host.knolo') : undefined;
     const hostBytes = hostFile && existsSync(hostFile) ? readBounded(hostFile, KAR_CLI_MAX_IMAGE_BYTES) : undefined;
-    return { alias: entry.alias, kind: entry.kind, record: nested, hostBytes, input: { ...input, record: nested } };
+    return { alias: entry.alias, kind: entry.kind, record: nested, hostBytes, directory: directoryRecord ? directory : undefined, input: { ...input, record: nested } };
   }
-  const bytes = readBounded(entry.path, KAR_CLI_MAX_IMAGE_BYTES);
+  const bytes = readBounded(file, KAR_CLI_MAX_IMAGE_BYTES);
   const extra = {};
   if (entry.kind === 'kar-sidecar') extra.bindsTo = entry.bindsTo;
   if (entry.knowledgeRoot) extra.knowledgeRoot = entry.knowledgeRoot;
@@ -496,7 +509,7 @@ function materialMap(prepared) {
   for (const item of prepared) {
     if (item.bytes) members[item.alias] = { bytes: item.bytes };
     else if (item.files) members[item.alias] = { files: item.files };
-    else if (item.record) members[item.alias] = { record: item.record, ...(item.hostBytes ? { hostBytes: item.hostBytes } : {}) };
+    else if (item.record) members[item.alias] = { record: item.record, ...(item.hostBytes ? { hostBytes: item.hostBytes } : {}), ...(item.members ? { members: item.members } : {}) };
     else if (item.kind === 'excerpt') members[item.alias] = { excerpt: item.excerpt, ...(item.parentBytes ? { parentBytes: item.parentBytes } : {}) };
   }
   return members;
@@ -534,12 +547,41 @@ function collectMemberFiles(item, files, bundleMembers, record) {
     files.push({ path: relative, bytes });
     bundleMembers.push({ alias: item.alias, kind: item.kind, path: relative, sha256: digest(bytes) });
     if (item.hostBytes) files.push({ path: `members/${item.alias}/host.knolo`, bytes: item.hostBytes });
+    if (item.bundle) {
+      files.push({ path: `members/${item.alias}/bundle.json`, bytes: Buffer.from(`${JSON.stringify(item.bundle, null, 2)}\n`) });
+      for (const file of requireBundleFiles(item.bundle)) {
+        if (file?.path === 'composition.json' || file?.path === 'host.knolo') continue;
+        files.push({ path: `members/${item.alias}/${file?.path}`, bytes: readBundleFile(item.directory, item.bundle, file?.path) });
+      }
+    }
   }
 }
 
-function loadMemberBytes(dir, bundle, member, overrides) {
+// A nested composition directory keeps its own bundle.json, which says where
+// the material of its members is.
+function readChildBundle(api, directory, record) {
+  const file = path.join(directory, 'bundle.json');
+  if (!existsSync(file)) return {};
+  const bundle = readBoundedJson(file);
+  return { bundle, members: loadChildMembers(api, directory, bundle, record) };
+}
+
+function loadChildMembers(api, directory, bundle, record) {
+  const members = {};
+  for (const member of api.parseCompositionRecord(record).members) {
+    const loaded = loadMemberBytes(api, directory, bundle, member, new Map());
+    if (loaded) members[member.alias] = loaded;
+  }
+  return members;
+}
+
+function hasDomainFiles(members) {
+  return Object.values(members).some((item) => item && ('files' in item || (item.members && hasDomainFiles(item.members))));
+}
+
+function loadMemberBytes(api, dir, bundle, member, overrides) {
   const override = overrides.get(member.alias);
-  if (override) return loadOverrideMember(member, override);
+  if (override) return loadOverrideMember(api, member, override);
   const listed = Array.isArray(bundle?.members)
     ? bundle.members.find((item) => item && typeof item === 'object' && Object.hasOwn(item, 'alias') && item.alias === member.alias)
     : undefined;
@@ -563,7 +605,17 @@ function loadMemberBytes(dir, bundle, member, overrides) {
     const directory = listed.path.split('/').slice(0, -1).join('/');
     const hostPath = directory ? `${directory}/host.knolo` : 'host.knolo';
     const hostFile = requireBundleFiles(bundle).find((file) => file && file.path === hostPath);
-    return { record, ...(hostFile ? { hostBytes: readBundleFile(dir, bundle, hostPath) } : {}) };
+    // One directory for each alias: nested bundles cannot share a directory, so
+    // the files on disk limit how much is read.
+    const bundlePath = `members/${member.alias}/bundle.json`;
+    const childBundle = listed.path === `members/${member.alias}/composition.json` && requireBundleFiles(bundle).some((file) => file?.path === bundlePath)
+      ? JSON.parse(new TextDecoder().decode(readBundleFile(dir, bundle, bundlePath, KAR_CLI_MAX_TEXT_BYTES)))
+      : undefined;
+    return {
+      record,
+      ...(hostFile ? { hostBytes: readBundleFile(dir, bundle, hostPath) } : {}),
+      ...(childBundle ? { members: loadChildMembers(api, safeJoin(dir, directory, { checkSymlinks: true }), childBundle, record) } : {}),
+    };
   }
   if (member.kind === 'excerpt') {
     const excerpt = JSON.parse(new TextDecoder().decode(readBundleFile(dir, bundle, listed.path, KAR_CLI_MAX_TEXT_BYTES)));
@@ -574,7 +626,7 @@ function loadMemberBytes(dir, bundle, member, overrides) {
   return { bytes: readBundleFile(dir, bundle, listed.path) };
 }
 
-function loadOverrideMember(member, file) {
+function loadOverrideMember(api, member, file) {
   if (member.kind === 'domain-pack') return { files: readDomainFiles(file) };
   if (member.kind === 'composition') {
     const directory = resolve(file);
@@ -583,7 +635,8 @@ function loadOverrideMember(member, file) {
     const record = readBoundedJson(nestedPath);
     const hostFile = directoryRecord ? path.join(directory, 'host.knolo') : undefined;
     const hostBytes = hostFile && existsSync(hostFile) ? readBounded(hostFile, KAR_CLI_MAX_IMAGE_BYTES) : undefined;
-    return { record, ...(hostBytes ? { hostBytes } : {}) };
+    const { members } = directoryRecord ? readChildBundle(api, directory, record) : {};
+    return { record, ...(hostBytes ? { hostBytes } : {}), ...(members ? { members } : {}) };
   }
   if (member.kind === 'excerpt') return { excerpt: readBoundedJson(file) };
   return { bytes: readBounded(file, KAR_CLI_MAX_IMAGE_BYTES) };
@@ -666,7 +719,7 @@ async function domainResolver() {
       if (!loaded.ok) return null;
       return { id: loaded.pack.id, version: String(loaded.pack.version), root: authoring.domainPackRoot(loaded.pack) };
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeTempDir(dir);
     }
   };
 }
@@ -728,9 +781,11 @@ async function signAttestation(api, attestation, flags) {
     ...(keyringRoot ? { keyringRoot } : {}),
   };
   const payload = api.attestationSignaturePayload(envelope);
-  const cryptoKey = privateKey.length === 32
-    ? await crypto.subtle.importKey('raw', privateKey, { name: 'Ed25519' }, false, ['sign'])
-    : await crypto.subtle.importKey('pkcs8', privateKey, { name: 'Ed25519' }, false, ['sign']);
+  // WebCrypto reads 32 raw bytes as a public key, so a seed gets its PKCS #8 header.
+  const pkcs8 = privateKey.length === 32
+    ? Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), privateKey])
+    : privateKey;
+  const cryptoKey = await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'Ed25519' }, false, ['sign']);
   const signature = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, cryptoKey, payload));
   return api.withCompositionSignature(attestation, {
     principal,

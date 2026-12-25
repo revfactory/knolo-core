@@ -1,4 +1,5 @@
 import type { AgentDefinitionV1 } from './agent.js';
+import { ERROR_STACK } from './utils/error_stack.js';
 import { PROMISE_THEN } from './utils/promise_then.js';
 
 export interface RouteCandidateV1 {
@@ -42,10 +43,6 @@ const NUMBER_VALUE_OF = Number.prototype.valueOf;
 const BOOLEAN_VALUE_OF = Boolean.prototype.valueOf;
 const BIGINT_VALUE_OF = BigInt.prototype.valueOf;
 const SYMBOL_VALUE_OF = Symbol.prototype.valueOf;
-const ERROR_STACK = Object.getOwnPropertyDescriptor(
-  Error.prototype,
-  'stack'
-)?.get;
 
 function hasIntrinsicSlot(
   fn: Function | undefined,
@@ -98,6 +95,11 @@ function ownField(value: object, key: string | number): unknown {
     : undefined;
 }
 
+// Models that fill a fixed JSON schema write null for a field they leave out.
+function optionalField(value: object, key: string): unknown {
+  return ownField(value, key) ?? undefined;
+}
+
 export function isRouteDecisionV1(x: unknown): x is RouteDecisionV1 {
   if (!isPlainRecord(x)) return false;
 
@@ -107,15 +109,15 @@ export function isRouteDecisionV1(x: unknown): x is RouteDecisionV1 {
   if (typeof selected !== 'string' || !selected.trim()) {
     return false;
   }
-  const intent = ownField(x, 'intent');
+  const intent = optionalField(x, 'intent');
   if (intent !== undefined && typeof intent !== 'string') {
     return false;
   }
-  const entities = ownField(x, 'entities');
+  const entities = optionalField(x, 'entities');
   if (entities !== undefined && !isPlainRecord(entities)) {
     return false;
   }
-  const risk = ownField(x, 'risk');
+  const risk = optionalField(x, 'risk');
   if (risk !== undefined && (typeof risk !== 'string' || !RISK_LEVELS.has(risk))) {
     return false;
   }
@@ -123,7 +125,7 @@ export function isRouteDecisionV1(x: unknown): x is RouteDecisionV1 {
   if (!Array.isArray(candidates) || candidates.length < 1) {
     return false;
   }
-  const needsTools = ownField(x, 'needsTools');
+  const needsTools = optionalField(x, 'needsTools');
   if (needsTools !== undefined) {
     if (!Array.isArray(needsTools)) return false;
     const toolsLen = needsTools.length;
@@ -154,7 +156,7 @@ export function isRouteDecisionV1(x: unknown): x is RouteDecisionV1 {
     ) {
       return false;
     }
-    const why = ownField(candidate, 'why');
+    const why = optionalField(candidate, 'why');
     if (why !== undefined && typeof why !== 'string') {
       return false;
     }

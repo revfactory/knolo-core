@@ -1,3 +1,4 @@
+import { hasBuiltInSlot } from '../utils/builtin_slots.js';
 import { KiteError } from './errors.js';
 import {
   KITE_BOUNDS,
@@ -5,7 +6,6 @@ import {
   type KiteChange,
   type KiteChangeKind,
 } from './types.js';
-import { PROMISE_THEN } from '../utils/promise_then.js';
 
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 // A search inside the variant budget can hold maxVariants - 1 changes, one
@@ -30,46 +30,8 @@ function isNonNegativeSafeInteger(value: unknown): value is number {
   );
 }
 
-const NOOP = (): void => {};
 const HAS_OWN = Object.prototype.hasOwnProperty;
 const OBJECT_TO_STRING = Object.prototype.toString;
-const DATE_VALUE_OF = Date.prototype.valueOf;
-const MAP_HAS = Map.prototype.has;
-const SET_HAS = Set.prototype.has;
-const WEAK_MAP_HAS = WeakMap.prototype.has;
-const WEAK_SET_HAS = WeakSet.prototype.has;
-const WEAK_REF_DEREF =
-  typeof WeakRef === 'function' ? WeakRef.prototype.deref : undefined;
-const FINALIZATION_REGISTRY_UNREGISTER =
-  typeof FinalizationRegistry === 'function'
-    ? FinalizationRegistry.prototype.unregister
-    : undefined;
-const REGEXP_EXEC = RegExp.prototype.exec;
-const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
-  ArrayBuffer.prototype,
-  'byteLength'
-)?.get;
-const SHARED_ARRAY_BUFFER_BYTE_LENGTH =
-  typeof SharedArrayBuffer === 'function'
-    ? Object.getOwnPropertyDescriptor(
-        SharedArrayBuffer.prototype,
-        'byteLength'
-      )?.get
-    : undefined;
-const DATA_VIEW_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
-  DataView.prototype,
-  'byteLength'
-)?.get;
-const TYPED_ARRAY_TAG = Object.getOwnPropertyDescriptor(
-  Object.getPrototypeOf(Uint8Array.prototype),
-  Symbol.toStringTag
-)?.get;
-const BOOLEAN_VALUE_OF = Boolean.prototype.valueOf;
-const NUMBER_VALUE_OF = Number.prototype.valueOf;
-const STRING_VALUE_OF = String.prototype.valueOf;
-const SYMBOL_VALUE_OF = Symbol.prototype.valueOf;
-const BIGINT_VALUE_OF =
-  typeof BigInt === 'function' ? BigInt.prototype.valueOf : undefined;
 const ERROR_IS_ERROR = (
   Error as unknown as { isError?: (value: unknown) => boolean }
 ).isError;
@@ -106,43 +68,7 @@ function hasExoticBrand(value: object): boolean {
   } catch {
     return true;
   }
-  if (TYPED_ARRAY_TAG) {
-    try {
-      if (TYPED_ARRAY_TAG.call(value) !== undefined) return true;
-    } catch {
-      // Non-TypedArray throws or returns undefined.
-    }
-  }
-  try { DATE_VALUE_OF.call(value); return true; } catch { /* not Date */ }
-  try { MAP_HAS.call(value, undefined); return true; } catch { /* not Map */ }
-  try { SET_HAS.call(value, undefined); return true; } catch { /* not Set */ }
-  try { WEAK_MAP_HAS.call(value, value); return true; } catch { /* not WeakMap */ }
-  try { WEAK_SET_HAS.call(value, value); return true; } catch { /* not WeakSet */ }
-  if (WEAK_REF_DEREF) {
-    try { WEAK_REF_DEREF.call(value); return true; } catch { /* not WeakRef */ }
-  }
-  if (FINALIZATION_REGISTRY_UNREGISTER) {
-    try { FINALIZATION_REGISTRY_UNREGISTER.call(value, value); return true; } catch { /* not FinalizationRegistry */ }
-  }
-  try { REGEXP_EXEC.call(value, ''); return true; } catch { /* not RegExp */ }
-  try { PROMISE_THEN.call(value, NOOP, NOOP); return true; } catch { /* not Promise */ }
-  if (ARRAY_BUFFER_BYTE_LENGTH) {
-    try { ARRAY_BUFFER_BYTE_LENGTH.call(value); return true; } catch { /* not ArrayBuffer */ }
-  }
-  if (SHARED_ARRAY_BUFFER_BYTE_LENGTH) {
-    try { SHARED_ARRAY_BUFFER_BYTE_LENGTH.call(value); return true; } catch { /* not SharedArrayBuffer */ }
-  }
-  if (DATA_VIEW_BYTE_LENGTH) {
-    try { DATA_VIEW_BYTE_LENGTH.call(value); return true; } catch { /* not DataView */ }
-  }
-  try { BOOLEAN_VALUE_OF.call(value); return true; } catch { /* not Boolean */ }
-  try { NUMBER_VALUE_OF.call(value); return true; } catch { /* not Number */ }
-  try { STRING_VALUE_OF.call(value); return true; } catch { /* not String */ }
-  try { SYMBOL_VALUE_OF.call(value); return true; } catch { /* not Symbol */ }
-  if (BIGINT_VALUE_OF) {
-    try { BIGINT_VALUE_OF.call(value); return true; } catch { /* not BigInt */ }
-  }
-  return false;
+  return hasBuiltInSlot(value);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

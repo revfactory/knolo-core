@@ -1,3 +1,4 @@
+import { refusePendingPack } from './utils/pending_pack.js';
 import type { Pack } from './pack.js';
 import type { QueryOptions } from './query.js';
 import { validateQueryOptions } from './query.js';
@@ -57,6 +58,30 @@ export type ResolvedAgent = {
   systemPrompt: string;
   retrievalOptions: QueryOptions;
 };
+
+const DEFINITION_FIELDS: readonly (keyof AgentDefinitionV1)[] = [
+  'id',
+  'version',
+  'name',
+  'description',
+  'systemPrompt',
+  'retrievalDefaults',
+  'toolPolicy',
+  'metadata',
+];
+const RETRIEVAL_FIELDS: readonly (keyof AgentRetrievalDefaults)[] = [
+  'namespace',
+  'topK',
+  'queryExpansion',
+  'semantic',
+  'minScore',
+  'requirePhrases',
+  'source',
+];
+const TOOL_POLICY_FIELDS: readonly (keyof AgentToolPolicy)[] = [
+  'mode',
+  'tools',
+];
 
 const DATE_VALUE_OF = Date.prototype.valueOf;
 const REGEXP_SOURCE_GETTER = Object.getOwnPropertyDescriptor(
@@ -215,6 +240,18 @@ function validateAgentMetadata(id: string, metadata: unknown): void {
 }
 
 export function validateAgentRegistry(reg: AgentRegistry): void {
+  validateRegistry(reg, true);
+}
+
+/**
+ * Internal, for a pack that exists already: an unknown field in an agent
+ * definition does not stop it from loading.
+ */
+export function validateStoredAgentRegistry(reg: unknown): void {
+  validateRegistry(reg, false);
+}
+
+function validateRegistry(reg: unknown, strict: boolean): void {
   if (!isRecordObject(reg)) {
     throw new Error('agent registry must be an object.');
   }
@@ -233,7 +270,7 @@ export function validateAgentRegistry(reg: AgentRegistry): void {
       throw new Error('agent definition must be an object.');
     }
     const agent = agents[i];
-    const id = validateAgentDefinitionInternal(agent);
+    const id = validateAgentDefinitionInternal(agent, strict);
     if (seen.has(id)) {
       throw new Error(`agent id must be unique: ${id}`);
     }
@@ -242,10 +279,28 @@ export function validateAgentRegistry(reg: AgentRegistry): void {
 }
 
 export function validateAgentDefinition(agent: AgentDefinitionV1): void {
-  validateAgentDefinitionInternal(agent);
+  validateAgentDefinitionInternal(agent, true);
 }
 
-function validateAgentDefinitionInternal(agent: unknown): string {
+/** Without this, a misspelled `toolPolicy` would allow every tool. */
+function rejectUnknownFields(
+  id: string,
+  part: string,
+  value: Record<string, unknown>,
+  known: readonly string[]
+): void {
+  for (const key of Object.keys(value)) {
+    if (!known.includes(key))
+      throw new Error(
+        `agent ${id} has an unknown field "${part}${key}". Known fields: ${known.join(', ')}.`
+      );
+  }
+}
+
+function validateAgentDefinitionInternal(
+  agent: unknown,
+  strict: boolean
+): string {
   if (!isRecordObject(agent)) {
     throw new Error('agent definition must be an object.');
   }
@@ -256,6 +311,7 @@ function validateAgentDefinitionInternal(agent: unknown): string {
   if (!/^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(id)) {
     throw new Error(`agent id must be slug-like: ${id}`);
   }
+  if (strict) rejectUnknownFields(id, '', agent, DEFINITION_FIELDS);
   const version = ownField(agent, 'version');
   if (version !== 1) {
     throw new Error(`agent ${id} version must be 1.`);
@@ -281,6 +337,8 @@ function validateAgentDefinitionInternal(agent: unknown): string {
   if (!isRecordObject(defaults)) {
     throw new Error(`agent ${id} retrievalDefaults must be an object.`);
   }
+  if (strict)
+    rejectUnknownFields(id, 'retrievalDefaults.', defaults, RETRIEVAL_FIELDS);
   const namespace = snapshotDenseStringArray(
     ownField(defaults, 'namespace'),
     true
@@ -367,6 +425,8 @@ function validateAgentDefinitionInternal(agent: unknown): string {
     if (!isRecordObject(toolPolicy)) {
       throw new Error(`agent ${id} toolPolicy must be an object.`);
     }
+    if (strict)
+      rejectUnknownFields(id, 'toolPolicy.', toolPolicy, TOOL_POLICY_FIELDS);
     const mode = ownField(toolPolicy, 'mode');
     const tools = snapshotDenseStringArray(ownField(toolPolicy, 'tools'), true);
     if (mode !== 'allow' && mode !== 'deny') {
@@ -396,6 +456,7 @@ function validateAgentDefinitionInternal(agent: unknown): string {
 }
 
 function getOwnAgentList(pack: Pack): unknown[] | undefined {
+  refusePendingPack(pack);
   if (!isRecordObject(pack)) return undefined;
   const meta = ownField(pack, 'meta');
   if (!isRecordObject(meta)) return undefined;
@@ -437,6 +498,9 @@ export function getAgent(
   return undefined;
 }
 
+// A name may use the letters of any alphabet: {{name}}, {{prénom}}, {{이름}}.
+const PLACEHOLDER = /\{\{\s*([\p{L}\p{M}\p{N}_.-]+)\s*\}\}/gu;
+
 export function buildSystemPrompt(
   agent: AgentDefinitionV1,
   patch: Record<string, string | number | boolean> = {}
@@ -475,9 +539,9 @@ export function buildSystemPrompt(
     );
   }
 
-  const placeholders = Array.from(
-    source.matchAll(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g)
-  ).map((m) => m[1]);
+  const placeholders = Array.from(source.matchAll(PLACEHOLDER)).map(
+    (m) => m[1]
+  );
   // Inherited properties are not prompt patch values.
   const requireOwnPatchValue = (key: string): void => {
     if (Reflect.getOwnPropertyDescriptor(patch, key) === undefined) {
@@ -488,7 +552,7 @@ export function buildSystemPrompt(
   };
   for (const key of placeholders) requireOwnPatchValue(key);
 
-  return source.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (_match, key) => {
+  return source.replace(PLACEHOLDER, (_match, key) => {
     // An earlier replacement may have changed the patch.
     requireOwnPatchValue(key);
     const value = patch[key];

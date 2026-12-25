@@ -1,3 +1,4 @@
+import { storeFileError } from './store_file.node.js';
 import {
   closeSync,
   constants as fsConstants,
@@ -5,11 +6,10 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
-import { writeFileDurablySync } from './durable_write.node.js';
+import { removeFileSync, writeFileDurablySync } from './durable_write.node.js';
 import {
   KnowledgeImageStoreV5,
   KnowledgeTransactionV5,
@@ -23,7 +23,9 @@ import type { KnowledgeMergeApplyOptionsV1 } from './knowledge_merge_v5.js';
 import {
   DurableKnowledgeWriterLeaseV5,
   type DurableKnowledgeWriterLeaseOptionsV1,
+  type DurableKnowledgeWriterLeaseRecordV1,
 } from './knowledge_lease_v5.node.js';
+import { bindFilePath } from './store_path.node.js';
 
 export type DurableKnowledgeImageStoreOptionsV5 = {
   lease?: DurableKnowledgeWriterLeaseOptionsV1;
@@ -76,6 +78,7 @@ export class DurableKnowledgeImageStoreV5 {
     const leaseOption = ownField(options, 'lease') as
       DurableKnowledgeWriterLeaseOptionsV1 | undefined;
     const useLease = leaseOption !== undefined;
+    filePath = bindFilePath(filePath);
     const lockPath = `${filePath}.lock`;
     mkdirSync(dirname(filePath), { recursive: true });
     const lease = useLease
@@ -109,7 +112,7 @@ export class DurableKnowledgeImageStoreV5 {
         throw initialError;
       }
       releaseLock(lease, lockPath, useLease);
-      throw error;
+      throw storeFileError(error, 'V5 durable store', filePath);
     }
   }
 
@@ -186,16 +189,33 @@ export class DurableKnowledgeImageStoreV5 {
     return transaction;
   }
 
+  /**
+   * Extends the writer lease before it expires, by its current lifetime
+   * unless `ttlMs` is given. Renewal is explicit; the store starts no timer.
+   */
+  renewLease(ttlMs?: number): DurableKnowledgeWriterLeaseRecordV1 {
+    this.assertOpen();
+    if (!this.lease) {
+      throw new Error('V5 durable store was opened without a writer lease.');
+    }
+    return this.lease.renew(ttlMs);
+  }
+
   close(): void {
     if (this.closed) return;
-    if (this.activeTransaction && !this.activeTransaction.closed) {
-      throw new Error(
-        'Cannot close V5 durable store with an active transaction.'
-      );
+    const open = this.activeTransaction;
+    if (open && !open.closed) {
+      if (!open.failed)
+        throw new Error(
+          'Cannot close V5 durable store with an active transaction. Call commit() or rollback() on it first.'
+        );
+      // The caller already has the error of that call. Throwing again from a
+      // `finally` block would hide it and leave the lock file behind.
+      open.rollback();
     }
     this.closed = true;
     if (this.lease) this.lease.release();
-    else rmSync(this.lockPath!, { force: true });
+    else removeFileSync(this.lockPath!);
   }
 
   commit(transaction: KnowledgeTransactionV5): KnowledgeSnapshotV5 {
@@ -392,11 +412,13 @@ function acquireLegacyLock(lockPath: string, filePath: string): undefined {
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(`V5 store is already locked: ${filePath}.`);
+      throw new Error(
+        `V5 store is already locked: ${filePath}. The lock file ${lockPath} names the process that opened the store. Delete it only if that process ended without closing the store.`
+      );
     }
     if (created) {
       try {
-        rmSync(lockPath, { force: true });
+        removeFileSync(lockPath);
       } catch {
         // Preserve original lock write error.
       }
@@ -412,7 +434,7 @@ function releaseLock(
 ): void {
   try {
     if (leased) lease?.release();
-    else rmSync(lockPath, { force: true });
+    else removeFileSync(lockPath);
   } catch {
     // Preserve the original failure.
   }
@@ -440,6 +462,9 @@ export class DurableKnowledgeTransactionV5 {
     return this.inner.closed;
   }
 
+  /** @internal The last addObject(), addObjects() or commit() threw. */
+  failed = false;
+
   constructor(
     private readonly store: DurableKnowledgeImageStoreV5,
     private readonly inner: KnowledgeTransactionV5
@@ -451,23 +476,34 @@ export class DurableKnowledgeTransactionV5 {
   }
 
   addObject(object: Parameters<KnowledgeTransactionV5['addObject']>[0]): this {
-    this.inner.addObject(object);
+    this.track(() => this.inner.addObject(object));
     return this;
   }
 
   addObjects(
     objects: Parameters<KnowledgeTransactionV5['addObjects']>[0]
   ): this {
-    this.inner.addObjects(objects);
+    this.track(() => this.inner.addObjects(objects));
     return this;
   }
 
   commit(): KnowledgeSnapshotV5 {
-    return this.store.commit(this.inner);
+    return this.track(() => this.store.commit(this.inner));
   }
 
   rollback(): void {
     this.inner.rollback();
     this.store.release(this);
+  }
+
+  /** Sets `failed` only after the call threw: close() must refuse a running commit. */
+  private track<T>(call: () => T): T {
+    this.failed = false;
+    try {
+      return call();
+    } catch (error) {
+      this.failed = true;
+      throw error;
+    }
   }
 }

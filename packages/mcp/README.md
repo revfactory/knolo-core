@@ -34,7 +34,9 @@ still use the startup identity.
 `knolo_search` lowercases the query. A quoted phrase is one contiguous whole
 phrase. Unquoted `OR` selects any remaining term. Unquoted stopwords and terms
 shorter than 3 characters are dropped. A query that drops every term matches
-nothing. Each kept term must appear as a whole word. `match` is `all`, `any`,
+nothing. Each kept term must appear as a whole word. A word in Chinese,
+Japanese, Korean, Thai, Lao, Khmer, or Burmese is searched by its pairs of
+neighbouring characters, also inside a longer word. `match` is `all`, `any`,
 `partial`, or `none`. Hits with more matched terms come first, then matches in
 the path's final segment and the first line, then matches in the rest of the
 text, then object id. The stopword list is in the
@@ -147,8 +149,11 @@ configuration. Its policy root must equal the `policyRoot` committed in the
 image, so the policy is chosen when the image is built. To change it, build a
 new image and update the `sha256` and `stateRoot` pins.
 
-This script builds a one-chunk image, writes the matching policy file, and
-prints both pins. It requires `@knolo/core`.
+For a folder of Markdown, text, or JSON files, `knolo build --mcp` of
+[`@knolo/cli`](../cli/README.md#give-your-files-to-an-agent) writes the image,
+this policy file, and the config below with both pins.
+
+This script does the same by hand for one chunk. It requires `@knolo/core`.
 
 ```js
 import { createHash } from 'node:crypto';
@@ -206,6 +211,7 @@ mount, and set its `principal` to `mcp:reader`.
 | `principal` | Optional. Compared with the mount's `principal`, not `agentId`. |
 | `kind`      | Optional object kind, such as `chunk`.                          |
 
+A field with another name, such as `principle`, is an error.
 JSON formatting and rule order do not change the policy root. A mount with a
 `kar` block also needs `query` access to `chunk` objects.
 
@@ -455,10 +461,12 @@ Codex CLI installs this server from the repository marketplace:
 
 ```sh
 codex plugin marketplace add HiveForensics-AI/knolo-core
+codex plugin add codex-knolo@knolo
 ```
 
-The plugin is `codex-knolo`. It starts
-`npx -y @knolo/mcp@0.2.6 --config ${KNOLO_MCP_CONFIG}`. A missing
+The plugin is `codex-knolo`. Set `KNOLO_MCP_CONFIG` to the absolute path of
+`knolo-mcp.json` in the environment that starts Codex. The plugin starts
+`npx -y @knolo/mcp@0.2.6` and passes that variable to the server. A missing
 `KNOLO_MCP_CONFIG` fails closed. The server does not listen on a port.
 
 Continue loads this server from `.continue/mcpServers/knolo.yaml` or from

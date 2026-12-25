@@ -4,11 +4,11 @@
 use crate::kar::closure::{close_frontiers, witness_json};
 use crate::kar::cover::covers_plan;
 use crate::kar::evaluate::{certificate_json, evaluate_bound, status_code, BoundInputs, KarResult};
-use crate::kar::json::{canonicalize, digest_json, parse_json, stringify, Json};
+use crate::kar::json::{canonicalize, digest_json, parse_json, parse_result_json, stringify, Json};
 use crate::kar::model::{
     build_indexes, graph_json, is_root, only_keys, plan_json, prepare_graph, prepare_image,
-    semantic_root_of, validate_plan, Graph, Indexes, Plan, PreparedImage, FRONTIERS, KAR_API,
-    KAR_VERSION,
+    semantic_root_of, unresolved_evidence, validate_plan, Graph, Indexes, Plan, PreparedImage,
+    FRONTIERS, KAR_API, KAR_VERSION,
 };
 use crate::{mount_knowledge_image, CborValue};
 
@@ -187,7 +187,7 @@ pub fn verify_kar_dossier_v5(
             status: Some(status_of(&actual)),
         };
     }
-    let claimed_certificate = match parse_json(certificate_json_text) {
+    let claimed_certificate = match parse_result_json(certificate_json_text) {
         Ok(value) => value,
         Err(error) => {
             return KarVerification {
@@ -199,7 +199,7 @@ pub fn verify_kar_dossier_v5(
         }
     };
     let actual_certificate =
-        parse_json(&actual.certificate_json).expect("dossier certificate is JSON");
+        parse_result_json(&actual.certificate_json).expect("dossier certificate is JSON");
     if canonicalize(&claimed_certificate) != canonicalize(&actual_certificate) {
         return KarVerification {
             ok: false,
@@ -208,7 +208,7 @@ pub fn verify_kar_dossier_v5(
             status: Some(status_of(&actual)),
         };
     }
-    let claimed_evaluation = match parse_json(evaluation_json) {
+    let claimed_evaluation = match parse_result_json(evaluation_json) {
         Ok(value) => value,
         Err(error) => {
             return KarVerification {
@@ -220,7 +220,7 @@ pub fn verify_kar_dossier_v5(
         }
     };
     let actual_evaluation =
-        parse_json(&actual.evaluation_json).expect("dossier evaluation is JSON");
+        parse_result_json(&actual.evaluation_json).expect("dossier evaluation is JSON");
     if canonicalize(&claimed_evaluation) != canonicalize(&actual_evaluation) {
         return KarVerification {
             ok: false,
@@ -248,7 +248,7 @@ pub fn verify_kar_dossier_v5(
 }
 
 fn status_of(dossier: &KarDossier) -> String {
-    parse_json(&dossier.evaluation_json)
+    parse_result_json(&dossier.evaluation_json)
         .ok()
         .and_then(|value| {
             value
@@ -310,6 +310,13 @@ fn open_session(
     );
     if let Some(error) = binding {
         return Err(error);
+    }
+    if unresolved_evidence(&sidecar_value.graph, &prepared.texts) {
+        return Err(KarRunError {
+            code: "KAR_GRAPH_NOT_BOUND".into(),
+            message: "The committed evidence graph names evidence that is not in this image."
+                .into(),
+        });
     }
     let indexes = build_indexes(&sidecar_value.graph);
     let semantic_root = semantic_root_of(&sidecar_value.graph);
@@ -562,7 +569,7 @@ fn certificate_code(certificate: &KarResult) -> Json {
 }
 
 fn compare_claim(actual: &KarEvaluation, claimed_json: &str, proposition: &str) -> KarVerification {
-    let claimed_value = match parse_json(claimed_json) {
+    let claimed_value = match parse_result_json(claimed_json) {
         Ok(value) => value,
         Err(_) => {
             return KarVerification {
@@ -581,7 +588,7 @@ fn compare_claim(actual: &KarEvaluation, claimed_json: &str, proposition: &str) 
             status: Some(actual.status.clone()),
         };
     };
-    let actual_certificate = parse_json(&actual.json)
+    let actual_certificate = parse_result_json(&actual.json)
         .ok()
         .and_then(|value| value.get("certificate").cloned())
         .unwrap_or(Json::Null);
@@ -609,7 +616,7 @@ fn compare_claim(actual: &KarEvaluation, claimed_json: &str, proposition: &str) 
             status: Some(actual.status.clone()),
         };
     }
-    let actual_value = parse_json(&actual.json).expect("evaluation JSON");
+    let actual_value = parse_result_json(&actual.json).expect("evaluation JSON");
     if let Some(flag) = envelope.get("experimental") {
         if flag != &Json::Bool(true) {
             return mismatch(actual, "experimental flag mismatch");
@@ -755,7 +762,7 @@ fn mismatch_reason(actual: &Json, claimed: &Json) -> String {
 
 fn dossier_from(session: &Session, proposition: &str) -> KarDossier {
     let evaluation = evaluation_from(session, proposition);
-    let evaluation_value = parse_json(&evaluation.json).expect("evaluation JSON");
+    let evaluation_value = parse_result_json(&evaluation.json).expect("evaluation JSON");
     let certificate = evaluation_value
         .get("certificate")
         .cloned()
@@ -1072,6 +1079,8 @@ fn evidence_reason(status: &str, necessary: Option<bool>, requirements: &[String
 
 fn decode_object_text(bytes: &[u8]) -> String {
     // `TextDecoder` is non-fatal. Invalid UTF-8 becomes U+FFFD.
+    // It also drops one leading byte order mark.
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -1132,6 +1141,21 @@ mod tests {
         assert_eq!(
             decode_object_text(&[0xed, 0xa0, 0x80]),
             "\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
+    }
+
+    #[test]
+    fn object_text_drops_one_leading_byte_order_mark() {
+        assert_eq!(decode_object_text(b"\xEF\xBB\xBFpolicy"), "policy");
+        assert_eq!(decode_object_text(b"\xEF\xBB\xBF"), "");
+        // Only the first mark is a signature. Later marks are text.
+        assert_eq!(
+            decode_object_text(b"\xEF\xBB\xBF\xEF\xBB\xBFpolicy"),
+            "\u{FEFF}policy"
+        );
+        assert_eq!(
+            decode_object_text(b"policy\xEF\xBB\xBF"),
+            "policy\u{FEFF}"
         );
     }
 

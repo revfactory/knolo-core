@@ -44,23 +44,24 @@ KnoLo Core packages your corpus into a single `.knolo` file and performs **deter
 ### Install
 
 ```bash
-npm install knolo-core
+npm install @knolo/core
 ```
 
 ### Minimal example
 
 ```ts
-import { buildPack, mountPack, query, makeContextPatch } from "knolo-core";
+import { buildPack, mountPack, query, makeContextPatch } from "@knolo/core";
 
 const docs = [
-  { id: "guide", namespace: "mobile", heading: "React Native Bridge", text: "The bridge sends messages between JS and native. You can throttle events..." },
+  { id: "guide", namespace: "mobile", heading: "React Native Bridge", text: "The React Native bridge sends messages between JS and native. You can throttle events..." },
   { id: "throttle", namespace: "mobile", heading: "Throttling", text: "Throttling reduces frequency of events..." }
 ];
 
 const bytes = await buildPack(docs);
 const kb = await mountPack({ src: bytes });
-const hits = query(kb, '"react native bridge" throttling', { topK: 5 });
-const patch = makeContextPatch(hits, { budget: "small" });
+const question = '"react native bridge" throttling';
+const hits = query(kb, question, { topK: 5 });
+const patch = makeContextPatch(hits, { budget: "small", query: question });
 ```
 
 ### CLI build
@@ -81,6 +82,8 @@ npx knolo docs.json knowledge.knolo --agents ./examples/agents
 
 When agent definitions are embedded into `meta.agents`, `resolveAgent(pack, { agentId, query, patch })` enforces **strict namespace binding**: `retrievalDefaults.namespace` always wins over caller `query.namespace`. This keeps retrieval deterministic and on-policy for each agent.
 
+`buildPack` and `validateAgentDefinition` reject a definition with a field they do not know, because a misspelled `toolPolicy` would allow every tool. Put your own values in `metadata`.
+
 ---
 
 ## Concepts
@@ -90,7 +93,7 @@ When agent definitions are embedded into `meta.agents`, `resolveAgent(pack, { ag
 * **Deterministic Retrieval**: lexical signals (terms, phrases, positions), not embeddings.
 * **Proximity**: bonus for smaller minimal span covering all query terms.
 * **MMR**: Maximum Marginal Relevance to promote diversity in the top-K.
-* **KNS**: tiny lexical numeric signature for stable tie-breaking.
+* **Tie-break**: equal scores are ordered by block id. MMR runs after that, so a hit that differs more can come before one with the same score.
 * **Context Patch**: structured snippets for LLM prompts (budgeted).
 
 ---
@@ -112,6 +115,7 @@ type BuildInputDoc = {
 
 ```ts
 const bytes: Uint8Array = await buildPack(docs: BuildInputDoc[], {
+  analyzer?: string; // how text is split into words, see "Languages"
   semantic?: {
     enabled: boolean;
     modelId: string;
@@ -130,6 +134,26 @@ const bytes: Uint8Array = await buildPack(docs: BuildInputDoc[], {
 * Provide `heading` for stronger field boosts.
 * Use stable `id` if you want `hit.source`.
 
+### Languages
+
+The default profile `knolo-analyzer/en-technical-v1` splits text at spaces and drops every accent and vowel sign. That fits English and most languages with Latin, Greek, or Cyrillic letters. For other languages, build the pack with `knolo-analyzer/multilingual-general-v2`:
+
+```ts
+const bytes = await buildPack(docs, {
+  analyzer: 'knolo-analyzer/multilingual-general-v2',
+});
+```
+
+| Text | Default profile | `multilingual-general-v2` |
+| --- | --- | --- |
+| Chinese, Japanese, Thai, Lao, Khmer, Burmese | A whole sentence is one word, so a question for `返金` finds nothing | Indexed by character and by pairs of neighbours |
+| Korean | `환불` does not find `환불은` | The same pairs, so the word is found with every particle |
+| Hindi, Bengali, Tamil, and other languages with vowel signs | `काल` (time) and `कील` (nail) are the same word | Vowel signs stay |
+| Japanese voiced sounds | `ガラス` (glass) and `カラス` (crow) are the same word | They stay different |
+| English and Latin accents | `café` finds `cafe` | The same words, hits, and scores |
+
+The profile is stored in the pack, and `query()`, receipts, and live packs follow it. Mixed text is fine. The index of a Chinese or Japanese text gets larger, because every character is stored twice. Versions before this profile open such a pack, but look up words the old way. The exact rules are pinned in `conformance/analyzers/multilingual-general-v2.json`.
+
 ---
 
 ## Querying & Results
@@ -147,7 +171,7 @@ type QueryOptions = {
     enabled?: boolean;         // default true
     docs?: number;             // top seed docs, default 3
     terms?: number;            // expanded lexical terms, default 4
-    weight?: number;           // tf scaling for expansion terms, default 0.35
+    weight?: number;           // share of all added terms together, default 0.35
     minTermLength?: number;    // default 3
   };
   semantic?: {
@@ -184,7 +208,7 @@ const hits: Hit[] = query(pack, '“react native bridge” throttling', {
 ### Semantic helper ergonomics
 
 ```ts
-import { hasSemantic, validateQueryOptions, validateSemanticQueryOptions } from "knolo-core";
+import { hasSemantic, validateQueryOptions, validateSemanticQueryOptions } from "@knolo/core";
 
 if (hasSemantic(pack)) {
   validateQueryOptions({
@@ -202,7 +226,7 @@ if (hasSemantic(pack)) {
 }
 ```
 
-`validateQueryOptions(...)` and `validateSemanticQueryOptions(...)` throw useful errors for invalid option types/ranges (for example `topK`, `queryExpansion.docs`, `topN`, `minLexConfidence`, blend weights, and missing `Float32Array` embedding types).
+`validateQueryOptions(...)` and `validateSemanticQueryOptions(...)` throw useful errors for invalid option types/ranges (for example `topK`, `queryExpansion.docs`, `topN`, `minLexConfidence`, blend weights, and an embedding that is not a `Float32Array`).
 
 **What the ranker does**
 
@@ -211,7 +235,7 @@ if (hasSemantic(pack)) {
 3. **Proximity bonus** (minimal span cover)
 4. **Heading overlap** boost
 5. Deterministic **pseudo-relevance query expansion** from top lexical seeds
-6. **KNS** tie-breaker (small, deterministic)
+6. Equal scores ordered by block id
 7. Optional semantic rerank over lexical top-N when confidence is low
 8. **De-dupe + MMR** diversity for final top-K
 
@@ -229,14 +253,22 @@ type ContextPatch = {
   facts: Array<{ s: string; p: string; o: string; evidence?: number[] }>;
 };
 
-const patch = makeContextPatch(hits, { budget: "mini" | "small" | "full" });
+const patch = makeContextPatch(hits, { budget: "mini" | "small" | "full", query: question });
 ```
+
+A long block is cut to the budget. With `query`, the snippet shows the part of the block with the most words of the question, and starts with `…` when text before it is left out. Without `query`, it shows the start of the block.
 
 **Budgets**
 
-* `mini` ≈ 512 tokens
-* `small` ≈ 1k tokens
-* `full` ≈ 2k tokens
+| Budget | Snippets | Characters for each snippet |
+| --- | --- | --- |
+| `mini` | 3 | 240 |
+| `small` (default) | 6 | 420 |
+| `full` | 10 | 900 |
+
+A longer text is cut at the limit and ends with `…`. At about 4 characters for a token, the snippets of a filled patch in English have about 180, 630, or 2,250 tokens.
+
+`definitions` and `facts` are reserved. `makeContextPatch` returns them as empty arrays.
 
 **Best practices**
 
@@ -281,7 +313,7 @@ query(pack, "throttle bridge", {
 });
 ```
 
-This keeps retrieval lexical/deterministic while increasing recall for related vocabulary found in top-ranked seed blocks.
+This keeps retrieval lexical/deterministic while increasing recall for related vocabulary found in top-ranked seed blocks. The added terms are ranked on their own, and all of them together add `weight` times the score of one term, so the words of the question decide the order.
 
 ### Optional semantic rerank (hybrid MVP)
 
@@ -299,7 +331,9 @@ query(pack, "throttle bridge", {
 });
 ```
 
-Lexical retrieval still runs first. Semantic rerank only touches top-N lexical candidates, and runs before de-dupe/MMR. If `pack.semantic` is missing, rerank is skipped silently; if `queryEmbedding` is omitted while enabled, `query(...)` throws.
+Lexical retrieval still runs first. Semantic rerank only touches top-N lexical candidates, and runs before de-dupe/MMR. If `pack.semantic` is missing, rerank is skipped silently; if `queryEmbedding` is omitted while enabled, `query(...)` throws. It also throws when there are lexical hits and `queryEmbedding` has another length than the vectors of the pack, or of the sidecar when there is one, which happens after a change of the embedding model, or a value that is not finite. This check does not depend on `force` or `minLexConfidence`.
+
+Reranked hits come first. Hits past `topN` follow them with lower scores, which can be negative. `evidence.lexicalScore` keeps the lexical score of every hit.
 
 Example with explicit validation:
 
@@ -340,6 +374,45 @@ Top-K results apply near-duplicate suppression (5-gram Jaccard) and MMR (λ≈0.
 
 ## Pack Format (Spec)
 
+`buildPack()` writes the version 4 container. `buildPack(docs, { format: 3 })` writes the older version 3 layout. `mountPack()` reads both.
+
+### Version 4 container
+
+The file is a header, the manifest, the section directory, and the sections, in this order. All integers are little-endian. The header has 192 bytes:
+
+| Offset | Type | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 8 bytes | `magic` | `KNLOV4` and two zero bytes |
+| 8 | u16 | `version` | `4` |
+| 10 | u16 | `flags` | `0` |
+| 12 | u32 | `headerLength` | `192 + manifestLength + directoryLength`, the offset of the first section |
+| 16 | u32 | `sectionCount` | Number of directory entries, 1 to 1024 |
+| 20 | u32 | `manifestLength` | Bytes of the manifest JSON |
+| 24 | u32 | `directoryLength` | Bytes of the directory JSON |
+| 28 | u32 | `reserved` | `0` |
+| 32 | 80 bytes | `manifestDigest` | Digest of the manifest JSON |
+| 112 | 80 bytes | `packDigest` | Digest of the bytes from `headerLength` to the end of the last section |
+
+A digest is the ASCII text `sha256-` with 64 lowercase hex digits. In the header it is filled up with zero bytes. JSON is UTF-8.
+
+The manifest is `{ version: 4, sources }`. Each source has an `id`, the `digest` of its text, and the versions of the parser, the analyzer, and the chunking.
+
+The directory is an array with one `{ name, schema, encoding, required, capabilities, offset, length, digest }` for each section. `offset` counts from the start of the file, and `digest` covers the bytes of the section. `schema` is `1` for these sections:
+
+| Section | Encoding | Required | Content |
+| --- | --- | --- | --- |
+| `metadata` | `json` | yes | `version`, `format`, `analyzer`, `stats`, and `agents` and `claimGraph` (its number of nodes and edges) when the pack has them |
+| `lexicon` | `json` | yes | **Lexicon JSON**, see below |
+| `postings` | `raw` | yes | **Postings**, see below. The number of values is `length / 4` |
+| `chunks` | `json` | yes | One object for each block: `id`, `text`, `heading`, `docId`, `namespace`, `len`, and fields derived from the text |
+| `manifest` | `json` | yes | The same bytes as the manifest after the header |
+| `semantic` | `json` | no | `version`, `modelId`, `dims`, `encoding`, `perVectorScale`, `vecs`, and `scales`, with the quantization below |
+| `claims` | `json` | no | The claim graph |
+
+A reader compares every digest with the bytes, rejects a required section that it does not know, and may skip an optional one. `inspectPackV4(arrayBuffer)` does these checks and returns the digests, the manifest, and the directory.
+
+### Version 3 layout
+
 **Binary layout**
 
 ```
@@ -347,7 +420,8 @@ Top-K results apply near-duplicate suppression (5-gram Jaccard) and MMR (λ≈0.
 [lexLen:u32][lexicon JSON]
 [postCount:u32][postings u32[]]
 [blocksLen:u32][blocks JSON]
-[semLen:u32][semantic JSON][semBlobLen:u32][semantic blob] // optional tail at EOF
+[semLen:u32][semantic JSON][semBlobLen:u32][semantic blob] // optional
+[graphLen:u32][claim graph JSON] // optional, on by default
 ```
 
 **Meta JSON**
@@ -366,7 +440,7 @@ Top-K results apply near-duplicate suppression (5-gram Jaccard) and MMR (λ≈0.
 
 **Optional semantic tail**
 
-* Fully backward compatible: if EOF is reached immediately after `blocks JSON`, no semantic data is present.
+* Fully backward compatible: if EOF or the claim graph (a JSON object with `nodes` and `edges`) comes immediately after `blocks JSON`, no semantic data is present.
 * Semantic tail schema version is `1` (`semantic.version = 1`).
 * `buildPack(..., { semantic })` can now generate this section from provided `Float32Array` embeddings (no model inference at build time).
 * Quantization is deterministic `int8_l2norm` per vector:
@@ -444,10 +518,10 @@ const hits = query(pack, userQuestion, {
 * Flattened `Uint32Array`:
 
   ```
-  termId, blockId+1, pos, pos, …, 0, blockId+1, …, 0, 0, termId, ...
+  termId, blockId+1, pos+1, pos+1, …, 0, blockId+1, …, 0, 0, termId, ...
   ```
 
-  Block IDs are encoded as `bid + 1` so `0` is reserved as the delimiter. Each block section ends with `0`, each term section ends with `0`.
+  Block IDs are encoded as `bid + 1` and token positions as `pos + 1`, so `0` is reserved as the delimiter. Each block section ends with `0`, each term section ends with `0`.
 
 **Blocks JSON (v1 / v2)**
 
@@ -565,7 +639,6 @@ A: Yes, end-to-end.
 * **BM25L**: length-normalized lexical ranking.
 * **Minimal span cover**: smallest token window containing all query terms.
 * **MMR**: diversity-promoting re-ranker balancing relevance & novelty.
-* **KNS**: deterministic lexical numeric signature (tie-breaker).
 
 ---
 

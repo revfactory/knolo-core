@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+
+import { configPathFromArgs } from '../dist/config.js';
 
 const packageRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -88,8 +90,20 @@ test('codex plugin starts the published stdio server', () => {
   );
   assert.deepEqual(mcp.mcpServers.knolo, {
     command: 'npx',
-    args: ['-y', '@knolo/mcp@0.2.6', '--config', '${KNOLO_MCP_CONFIG}'],
+    args: ['-y', '@knolo/mcp@0.2.6'],
+    env_vars: ['KNOLO_MCP_CONFIG'],
   });
+  // Codex passes args as written, without variable expansion, and hands the
+  // server only the variables that env_vars names.
+  const { args, env_vars: forwarded } = mcp.mcpServers.knolo;
+  const hostEnv = { KNOLO_MCP_CONFIG: path.resolve('knolo-mcp.json') };
+  const serverEnv = Object.fromEntries(
+    forwarded.map((name) => [name, hostEnv[name]])
+  );
+  assert.equal(
+    configPathFromArgs(args.slice(2), serverEnv),
+    hostEnv.KNOLO_MCP_CONFIG
+  );
   const encoded = JSON.stringify(mcp);
   assert.equal(encoded.includes('http'), false);
   assert.equal(encoded.includes('port'), false);
@@ -124,7 +138,7 @@ test('codex plugin starts the published stdio server', () => {
   assert.equal(marketplace.plugins[0].category, 'Developer Tools');
   assert.match(
     readme,
-    /codex plugin marketplace add HiveForensics-AI\/knolo-core/
+    /codex plugin marketplace add HiveForensics-AI\/knolo-core\ncodex plugin add codex-knolo@knolo\n/
   );
   assert.match(readme, /A missing\n`KNOLO_MCP_CONFIG` fails closed\./);
 });
@@ -208,6 +222,32 @@ test('install docs name every tool the server registers', () => {
   }
   assert.match(installDoc, /"graphSha256": /);
   assert.match(installDoc, /kar graph validate --image /);
+});
+
+test('example smoke commands name the server in this repository', () => {
+  const repoRoot = path.resolve(packageRoot, '../..');
+  const examples = path.join(repoRoot, 'examples');
+  let commands = 0;
+  for (const name of readdirSync(examples)) {
+    const file = path.join(examples, name, 'README.md');
+    if (!existsSync(file)) continue;
+    const text = readFileSync(file, 'utf8');
+    // Not "$(pwd)/...": Git Bash prints /c/..., and Node reads that as C:\c\...
+    const line = /^export KNOLO_MCP_ARGS="\$\(node -p '([^']+)'\)"$/gm;
+    for (const [, script] of text.matchAll(line)) {
+      const printed = spawnSync(process.execPath, ['-p', script], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+      });
+      assert.deepEqual(
+        JSON.parse(printed.stdout),
+        [path.join(packageRoot, 'bin', 'knolo-mcp.mjs')],
+        name
+      );
+      commands += 1;
+    }
+  }
+  assert.ok(commands >= 14, `${commands} commands`);
 });
 
 test('opencode config starts the published stdio server', async () => {
@@ -840,6 +880,49 @@ test('zed settings start the published stdio server', async () => {
   } finally {
     await rm(destination, { recursive: true, force: true });
   }
+});
+
+test('the Open WebUI smoke stops mcpo and its child processes', (t) => {
+  const python = ['python3', 'python'].find(
+    (name) =>
+      spawnSync(name, [
+        '-c',
+        'import sys; sys.version_info[0] == 3 or sys.exit(1)',
+      ]).status === 0
+  );
+  if (!python) return t.skip('Python 3 is not installed');
+  // The first process stands in for mcpo, the second for the Knolo server.
+  // Both hold the output pipe, so read() ends only when both are gone.
+  const script = `
+import subprocess, sys, threading
+import smoke
+
+bridge = """
+import subprocess, sys
+server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+print("ready", flush=True)
+server.wait()
+"""
+proc = subprocess.Popen(
+    [sys.executable, "-c", bridge],
+    start_new_session=True,
+    stdout=subprocess.PIPE,
+    text=True,
+)
+proc.stdout.readline()
+smoke.stop(proc)
+reader = threading.Thread(target=proc.stdout.read, daemon=True)
+reader.start()
+reader.join(10)
+print(proc.poll() is not None, not reader.is_alive(), flush=True)
+`;
+  const stopped = spawnSync(python, ['-B', '-c', script], {
+    cwd: path.resolve(packageRoot, '../../examples/open-webui'),
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.equal(stopped.stdout.trim(), 'True True');
 });
 
 test('documented pin commands search the fixture', async () => {

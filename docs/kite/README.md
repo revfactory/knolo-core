@@ -37,7 +37,9 @@ obligations and does not emit a verdict.
 `createKiteSession` and `evaluateKiteSession` add rules, completeness
 declarations, and declared changes. `verifyKiteCertificate` mounts the
 image again and recomputes the derivation. A stored hash that matches a
-stored hash is not verification.
+stored hash is not verification. When the results differ, `message` names the
+fields of the certificate, for example `Different: asOf, invarianceRoot.` when
+the date is missing.
 
 The Rust crate and the Python package replay the same derivation from a
 `knolo-kite-world-1` snapshot. They do not search the image. The ICP canister
@@ -52,6 +54,16 @@ From a checkout, after building core:
 node examples/kite-policy/run.mjs
 node conformance/kite/v1/run.mjs
 ```
+
+The CLI verifies the result file that it wrote:
+
+```bash
+knolo kite evaluate --image policy.knolo --contract contract.json --rules rules.json --out result.json
+knolo kite verify --image policy.knolo --contract contract.json --rules rules.json --certificate result.json
+```
+
+`--certificate` takes that result file, or only its `certificate` object. For a
+result file, the fields around the certificate must match the replay too.
 
 `knolo kite evaluate` and `knolo kite verify` are in npm `latest`
 `@knolo/cli@6.2.13`. Published `@knolo/cli@6.2.5` does not include them.

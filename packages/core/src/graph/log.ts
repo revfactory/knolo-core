@@ -1,4 +1,5 @@
 import type { Pack } from '../pack.runtime.js';
+import { dropRepeatedOps } from '../utils/op_log.js';
 import {
   canonicalEvidence,
   computeEdgeId,
@@ -7,6 +8,7 @@ import {
   normalizeClaimLabel,
 } from './claim_graph.js';
 import type { ClaimEdge, ClaimGraph, ClaimNode } from './claim_graph.js';
+import { getStrictTextDecoder, getTextEncoder } from '../utils/utf8.js';
 function cmpStr(a: string, b: string): number { return a < b ? -1 : a > b ? 1 : 0; }
 
 const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
@@ -113,18 +115,18 @@ export function appendOp(log: ClaimGraphLog, op: ClaimOp): ClaimGraphLog {
 }
 
 export function mergeClaimGraphLogs(a: ClaimGraphLog, b: ClaimGraphLog): ClaimGraphLog {
-  return { version: 1, ops: [...a.ops, ...b.ops].sort(compareOps) };
+  return { version: 1, ops: dropRepeatedOps([...a.ops, ...b.ops].sort(compareOps)) };
 }
 
 export function serializeClaimGraphLog(log: ClaimGraphLog): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify({ version: 1, ops: [...log.ops].sort(compareOps) }));
+  return getTextEncoder().encode(JSON.stringify({ version: 1, ops: [...log.ops].sort(compareOps) }));
 }
 
 export function deserializeClaimGraphLog(data: Uint8Array): ClaimGraphLog {
   const bytes = snapshotUint8Array(data);
   let parsed: unknown;
   try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const text = getStrictTextDecoder().decode(bytes);
     parsed = JSON.parse(text);
   } catch {
     throw new Error('Invalid ClaimGraphLog payload');

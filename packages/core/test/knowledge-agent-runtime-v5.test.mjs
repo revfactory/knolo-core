@@ -4,8 +4,11 @@ import {
   checkpointKnowledgeRunV1,
   createKnowledgeImageV5,
   createKnowledgeRunV1,
+  deserializeKnowledgeRunV1,
   executeKnowledgeAgentRunV1,
+  failKnowledgeRunV1,
   resumeKnowledgeRunV1,
+  serializeKnowledgeRunV1,
   startKnowledgeRunV1,
   verifyKnowledgeRunV1,
 } from '../dist/index.js';
@@ -48,6 +51,74 @@ test('V5 agent runtime orchestrates injected tools and durable checkpoints', asy
   verifyKnowledgeRunV1(second.run);
 });
 
+test('V5 agent runtime calls executeStep, executeTool and persist on their own options', async () => {
+  const host = {
+    run: run(),
+    input: { task: 'lookup' },
+    agent: allowedAgent,
+    index: new Map([['knolo', 'result-1']]),
+    saved: [],
+    now: () => 10,
+    executeStep({ lastToolResult }) {
+      if (lastToolResult)
+        return { kind: 'complete', result: { found: lastToolResult.output } };
+      return {
+        kind: 'tool',
+        call: {
+          type: 'tool_call',
+          callId: `call-${this.index.size}`,
+          tool: 'search',
+          args: { q: 'knolo' },
+        },
+      };
+    },
+    executeTool(call) {
+      return {
+        type: 'tool_result',
+        callId: call.callId,
+        tool: call.tool,
+        ok: true,
+        output: this.index.get(call.args.q),
+      };
+    },
+    async persist(next) {
+      this.saved.push(next.status);
+    },
+  };
+  const result = await executeKnowledgeAgentRunV1(host);
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(result.run.events.at(-1).payload, { found: 'result-1' });
+  assert.deepEqual(host.saved, ['running', 'completed']);
+  verifyKnowledgeRunV1(result.run);
+});
+
+test('V5 agent runtime touches executeStep only when it calls it', async () => {
+  const complete = () => ({ kind: 'complete', result: { ok: true } });
+  const execute = async (executeStep) => {
+    const saved = [];
+    const result = await executeKnowledgeAgentRunV1({
+      run: run(),
+      input: { task: 'lookup' },
+      agent: allowedAgent,
+      now: () => 10,
+      executeStep,
+      persist: async (next) => void saved.push(next.status),
+    });
+    return { status: result.status, saved };
+  };
+  const { proxy: revokedStep, revoke } = Proxy.revocable(complete, {});
+  revoke();
+  assert.deepEqual(await execute(revokedStep), {
+    status: 'failed',
+    saved: ['running', 'failed'],
+  });
+  const bareStep = Object.setPrototypeOf(() => complete(), null);
+  assert.deepEqual(await execute(bareStep), {
+    status: 'completed',
+    saved: ['running', 'completed'],
+  });
+});
+
 test('V5 agent runtime enforces tool policy, input binding, and step limits', async () => {
   const denied = await executeKnowledgeAgentRunV1({
     run: run(),
@@ -87,6 +158,30 @@ test('V5 agent runtime persists through the Node durable run store', async () =>
     assert.equal(store.snapshot().status, 'completed');
     store.close();
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('V5 agent runtime default clock accepts a run stamped ahead of the local clock', async () => {
+  // As created or checkpointed by a host whose clock is a minute ahead of this one.
+  const createdAt = Date.now() + 60_000;
+  const ahead = createKnowledgeRunV1({ agentId: 'universal-agent', imageStateRoot: run().imageStateRoot, input: { task: 'lookup' }, createdAt });
+  const execute = (current, executeStep) => executeKnowledgeAgentRunV1({ run: current, input: { task: 'lookup' }, executeStep });
+
+  const first = await execute(ahead, () => ({ kind: 'checkpoint', state: { phase: 'saved' } }));
+  assert.equal(first.status, 'paused');
+  const second = await execute(first.run, () => ({ kind: 'complete', result: { phase: 'done' } }));
+  assert.equal(second.status, 'completed');
+  assert.deepEqual(second.run.events.map((event) => event.at), Array(4).fill(createdAt));
+  verifyKnowledgeRunV1(second.run);
+
+  const failed = await execute(ahead, () => { throw new Error('model offline'); });
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.run.events.at(-1).payload.error, 'model offline');
+
+  // An injected clock is still taken as is and may not move backward.
+  await assert.rejects(
+    () => executeKnowledgeAgentRunV1({ run: ahead, input: { task: 'lookup' }, now: () => createdAt - 1, executeStep: () => ({ kind: 'complete' }) }),
+    /cannot move backward/i,
+  );
 });
 
 test('V5 agent runtime verifies running runs before executing steps or tools and isolates checkpoint state', async () => {
@@ -202,4 +297,28 @@ test('V5 agent runtime fails closed on malformed options, inherited step fields,
     /disk full/i,
   );
   assert.deepEqual(persistedStatuses, ['running', 'completed']);
+});
+
+test('V5 agent runtime records a failure whose error text holds half an emoji', async () => {
+  // V8 quotes a single UTF-16 unit here: Unexpected token '\ud83c', "🎉 Here is"... is not valid JSON
+  const persisted = [];
+  const failed = await executeKnowledgeAgentRunV1({
+    run: run(),
+    input: { task: 'lookup' },
+    now: () => 5,
+    persist: (next) => { persisted.push(next.status); },
+    executeStep: () => ({ kind: 'complete', result: JSON.parse('🎉 Here is the JSON you asked for') }),
+  });
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual(persisted, ['running', 'failed']);
+  assert.match(failed.run.events.at(-1).payload.error, /JSON/);
+  verifyKnowledgeRunV1(failed.run);
+
+  // Only the lone half is replaced; whole emoji are recorded unchanged.
+  const started = startKnowledgeRunV1(run(), 2);
+  const cut = failKnowledgeRunV1(started, `🎉 ok, cut ${'🎉'.slice(0, 1)}`, 3);
+  assert.equal(cut.events.at(-1).payload.error, '🎉 ok, cut \uFFFD');
+  const reopened = deserializeKnowledgeRunV1(serializeKnowledgeRunV1(cut));
+  assert.equal(reopened.runRoot, cut.runRoot);
+  assert.deepEqual(reopened.events.at(-1).payload, cut.events.at(-1).payload);
 });

@@ -4,12 +4,14 @@ import json
 import math
 import os
 import struct
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .errors import InvalidPackError
 from .models import FilterInput, Hit, Pack, PackMeta, PackStats, QueryOptions
+from .pack_v4 import is_pack_v4, mount_pack_v4, normalize_v4, tokenize_v4
 from .tokenize import normalize, tokenize
 
 _UINT32 = struct.Struct("<I")
@@ -34,6 +36,9 @@ def mount_pack_from_bytes(data: bytes | bytearray | memoryview) -> Pack:
         view = memoryview(data).cast("B")
     except TypeError as exc:  # pragma: no cover - defensive type guard
         raise TypeError("mount_pack_from_bytes() expects a bytes-like object") from exc
+
+    if is_pack_v4(view):
+        return mount_pack_v4(view)
 
     offset = 0
     meta_payload, offset = _read_json_section(view, offset, "meta")
@@ -88,7 +93,8 @@ def query(
     if not q.strip():
         return []
 
-    query_terms = tokenize(q)
+    is_v4 = pack.meta.version == 4
+    query_terms = tokenize_v4(q) if is_v4 else tokenize(q)
     if not query_terms:
         return []
 
@@ -100,13 +106,14 @@ def query(
     if not candidates:
         return []
 
-    namespace_filters = _normalize_filter_values(resolved.namespace)
-    source_filters = _normalize_filter_values(resolved.source)
+    fold = normalize_v4 if is_v4 else normalize
+    namespace_filters = _normalize_filter_values(resolved.namespace, fold)
+    source_filters = _normalize_filter_values(resolved.source, fold)
     if namespace_filters:
         candidates = {
             block_id: tf_map
             for block_id, tf_map in candidates.items()
-            if _matches_filter(pack.namespaces, block_id, namespace_filters)
+            if _matches_filter(pack.namespaces, block_id, namespace_filters, fold)
         }
     if not candidates:
         return []
@@ -115,7 +122,7 @@ def query(
         candidates = {
             block_id: tf_map
             for block_id, tf_map in candidates.items()
-            if _matches_filter(pack.doc_ids, block_id, source_filters)
+            if _matches_filter(pack.doc_ids, block_id, source_filters, fold)
         }
     if not candidates:
         return []
@@ -181,16 +188,32 @@ def _validate_query_options(options: QueryOptions) -> None:
         raise ValueError("query(...): min_score must be a finite number >= 0")
 
 
+def _postings_form(postings: tuple[int, ...], uses_offset_block_ids: bool) -> tuple[bool, bool]:
+    """Tell whether block ids and positions are stored as they are, not plus one.
+
+    Versions before 3.2.4 stored positions as they are, and versions before
+    0.3.0 also stored block ids as they are. Term 1 is the first word of the
+    first block that has words, so its first position is 0: stored as 1 today
+    and as 0 by the old versions.
+    """
+    first = next((index for index, value in enumerate(postings) if value != 0), 0)
+    head = postings[first : first + 3]
+    raw_block_ids = not uses_offset_block_ids or head[1:2] == (0,)
+    return raw_block_ids, head[2:3] == (0,)
+
+
 def _scan_postings(pack: Pack, term_ids: set[int]) -> tuple[dict[int, dict[int, int]], dict[int, int]]:
     candidates: dict[int, dict[int, int]] = {}
     dfs: dict[int, int] = {}
     uses_offset_block_ids = pack.meta.version >= 3
     postings = pack.postings
+    raw_block_ids, raw_positions = _postings_form(postings, uses_offset_block_ids)
     cursor = 0
 
     while cursor < len(postings):
         term_id = postings[cursor]
         cursor += 1
+        list_start = cursor
         if term_id == 0:
             continue
 
@@ -203,10 +226,11 @@ def _scan_postings(pack: Pack, term_ids: set[int]) -> tuple[dict[int, dict[int, 
 
             encoded_block_id = postings[cursor]
             cursor += 1
-            if encoded_block_id == 0:
+            # Ids and positions only go up, so a stored 0 value comes first.
+            if encoded_block_id == 0 and not (raw_block_ids and cursor == list_start + 1):
                 break
 
-            block_id = encoded_block_id - 1 if uses_offset_block_ids else encoded_block_id
+            block_id = encoded_block_id if raw_block_ids else encoded_block_id - 1
             tf = 0
 
             while True:
@@ -215,7 +239,7 @@ def _scan_postings(pack: Pack, term_ids: set[int]) -> tuple[dict[int, dict[int, 
 
                 position = postings[cursor]
                 cursor += 1
-                if position == 0:
+                if position == 0 and not (raw_positions and tf == 0):
                     break
                 tf += 1
 
@@ -254,7 +278,7 @@ def _resolve_avg_block_len(pack: Pack) -> float:
     return max(sum(lengths) / len(lengths), 1.0)
 
 
-def _normalize_filter_values(value: FilterInput) -> set[str]:
+def _normalize_filter_values(value: FilterInput, fold: Callable[[str], str]) -> set[str]:
     if value is None:
         return set()
     if isinstance(value, str):
@@ -268,19 +292,24 @@ def _normalize_filter_values(value: FilterInput) -> set[str]:
     for item in values:
         if not isinstance(item, str):
             raise ValueError("query(...): namespace/source filters must be strings or iterables of strings")
-        item_norm = normalize(item)
+        item_norm = fold(item)
         if item_norm:
             normalized.add(item_norm)
     return normalized
 
 
-def _matches_filter(values: tuple[str | None, ...], block_id: int, filter_values: set[str]) -> bool:
+def _matches_filter(
+    values: tuple[str | None, ...],
+    block_id: int,
+    filter_values: set[str],
+    fold: Callable[[str], str],
+) -> bool:
     if not filter_values:
         return True
     if block_id >= len(values):
         return False
     value = values[block_id]
-    return isinstance(value, str) and normalize(value) in filter_values
+    return isinstance(value, str) and fold(value) in filter_values
 
 
 def _parse_meta(payload: Any) -> PackMeta:

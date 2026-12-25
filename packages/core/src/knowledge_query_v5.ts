@@ -2,21 +2,27 @@ import { withPlanReason } from './plan_problem.js';
 import {
   canonicalCbor,
   digestDomain,
-  mountKnowledgeImageV5,
   type CborValue,
   type Digest,
   type KnowledgeImageV5,
   type KnowledgeObjectV1,
 } from './knowledge_image_v5.js';
 import { getTextDecoder, getTextEncoder } from './utils/utf8.js';
+import { isPlainObject } from './knowledge_query_index_logic.js';
 import {
   candidateObjectIdsForKnowledgeQueryIndexV1,
-  verifyKnowledgeQueryIndexV5,
   type KnowledgeQueryIndexV1,
 } from './knowledge_query_index_v5.js';
+import { V5_MAX_CBOR_DEPTH } from './cbor.js';
+import { verifyKnowledgeQueryIndexV5 as verifyMountedKnowledgeQueryIndexV5 } from './knowledge_query_index_logic.js';
+import { mountVerifiedImage } from './knowledge_verified_image_v5.js';
 
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 1000;
+const TYPED_ARRAY_TAG = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag
+)?.get;
 
 export type KnowledgeQueryScalarV1 = null | boolean | number | string;
 export type KnowledgeQueryFilterV1 = {
@@ -35,7 +41,15 @@ export type KnowledgeQueryJoinV1 = {
 };
 export type KnowledgeTextQueryModeV1 = 'all' | 'any' | 'partial';
 export type KnowledgeTextQueryRankV1 = 'id' | 'relevance';
-export type KnowledgeTextQueryTermV1 = { text: string; phrase: boolean };
+export type KnowledgeTextQueryTermV1 = {
+  text: string;
+  phrase: boolean;
+  /**
+   * Also count the text inside a longer word, but not inside a longer number
+   * or a longer Latin word. For languages without spaces.
+   */
+  substring?: true;
+};
 export type KnowledgeTextQueryV1 = {
   mode: KnowledgeTextQueryModeV1;
   terms: KnowledgeTextQueryTermV1[];
@@ -68,8 +82,8 @@ export type KnowledgeQueryResultV1 = {
 
 /**
  * Parse bounded EQL v1:
- * FROM <kind|*> [WHERE <field> = <literal> AND ...]
- *      [JOIN <kind|*> ON <field> = <field> ...]
+ * FROM <kind|*> [JOIN <kind|*> ON <field> = <field> ...]
+ *      [WHERE <field> = <literal> AND ...]
  *      [SEARCH "text"] [ORDER BY <field> [ASC|DESC]] [LIMIT <positive integer>]
  *
  * Fields are `id`, `kind`, and scalar `meta.<key>` values. SEARCH matches
@@ -115,9 +129,7 @@ export function parseKnowledgeQueryV5(
       leftField.type !== 'word' ||
       !isSupportedField(leftField.value)
     )
-      throw new Error(
-        `Unsupported V5 EQL join field: ${leftField?.value ?? ''}.`
-      );
+      throw new Error(unsupportedField('join field', leftField));
     const operator = tokens[cursor++];
     if (!operator || operator.type !== 'equals')
       throw new Error('V5 EQL JOIN currently supports only equality (=).');
@@ -127,9 +139,7 @@ export function parseKnowledgeQueryV5(
       rightField.type !== 'word' ||
       !isSupportedField(rightField.value)
     )
-      throw new Error(
-        `Unsupported V5 EQL join field: ${rightField?.value ?? ''}.`
-      );
+      throw new Error(unsupportedField('join field', rightField));
     joins.push({
       kind: joinKind,
       leftField: normalizeField(leftField.value),
@@ -143,7 +153,7 @@ export function parseKnowledgeQueryV5(
     while (true) {
       const field = tokens[cursor++];
       if (!field || field.type !== 'word' || !isSupportedField(field.value))
-        throw new Error(`Unsupported V5 EQL field: ${field?.value ?? ''}.`);
+        throw new Error(unsupportedField('field', field));
       const operator = tokens[cursor++];
       if (!operator || operator.type !== 'equals')
         throw new Error('V5 EQL WHERE currently supports only equality (=).');
@@ -178,7 +188,7 @@ export function parseKnowledgeQueryV5(
     cursor++;
     const field = tokens[cursor++];
     if (!field || field.type !== 'word' || !isSupportedField(field.value))
-      throw new Error(`Unsupported V5 EQL order field: ${field?.value ?? ''}.`);
+      throw new Error(unsupportedField('order field', field));
     let direction: KnowledgeQueryOrderV1['direction'] = 'asc';
     if (isWord(tokens[cursor], 'ASC') || isWord(tokens[cursor], 'DESC'))
       direction = tokens[
@@ -198,7 +208,7 @@ export function parseKnowledgeQueryV5(
       throw new Error(`V5 EQL LIMIT must be between 1 and ${MAX_LIMIT}.`);
   }
   if (cursor !== tokens.length)
-    throw new Error(`Unexpected V5 EQL token: ${tokens[cursor]?.value ?? ''}.`);
+    throw new Error(unexpectedToken(tokens[cursor]));
 
   filters.sort(
     (left, right) =>
@@ -222,15 +232,21 @@ export function queryKnowledgeImageV5(
   expression: string | KnowledgeQueryPlanV1,
   index?: KnowledgeQueryIndexV1
 ): KnowledgeQueryResultV1 {
-  const image = isKnowledgeImage(input)
-    ? mountKnowledgeImageV5(input.bytes)
-    : mountKnowledgeImageV5(input);
+  if (typeof expression !== 'string') expression = copyQueryPlan(expression);
+  return queryMountedImage(mountVerifiedImage(input), expression, index);
+}
+
+function queryMountedImage(
+  image: KnowledgeImageV5,
+  expression: string | KnowledgeQueryPlanV1,
+  index?: KnowledgeQueryIndexV1
+): KnowledgeQueryResultV1 {
   const plan =
     typeof expression === 'string'
       ? parseKnowledgeQueryV5(expression)
-      : expression;
+      : omitUndefinedPlanFields(expression);
   assertExecutablePlan(plan);
-  if (index) verifyKnowledgeQueryIndexV5(image, index);
+  if (index) verifyMountedKnowledgeQueryIndexV5(image, index);
   const candidates = index
     ? candidateObjectIdsForKnowledgeQueryIndexV1(index, plan)
     : undefined;
@@ -290,12 +306,10 @@ export function verifyKnowledgeQueryResultV5(
   input: KnowledgeImageV5 | ArrayBufferLike | Uint8Array,
   result: KnowledgeQueryResultV1
 ): void {
-  const image = isKnowledgeImage(input)
-    ? mountKnowledgeImageV5(input.bytes)
-    : mountKnowledgeImageV5(input);
+  const image = mountVerifiedImage(input);
   if (!result || result.version !== 1 || result.stateRoot !== image.stateRoot)
     throw new Error('V5 query result state root mismatch.');
-  const expected = queryKnowledgeImageV5(image, result.plan);
+  const expected = queryMountedImage(image, result.plan);
   // Undefined values are omitted, matching a missing field. Every other
   // enumerable field stays in the canonical bytes, so an extra field fails.
   const normalizeHits = (hits: readonly object[]): CborValue[] =>
@@ -318,6 +332,48 @@ export function verifyKnowledgeQueryResultV5(
   ) {
     throw new Error('V5 query result root mismatch.');
   }
+}
+
+/**
+ * Read the plan object of a caller once, before it is checked. The query and
+ * its result then use the same values, and the caller can reuse the object.
+ * A plan that throws while it is read, such as a revoked Proxy, is malformed.
+ */
+function copyQueryPlan(plan: KnowledgeQueryPlanV1): KnowledgeQueryPlanV1 {
+  try {
+    return copyPlanValue(plan, 1) as KnowledgeQueryPlanV1;
+  } catch {
+    throw new Error('Malformed V5 query plan.');
+  }
+}
+
+function copyPlanValue(value: unknown, depth: number): unknown {
+  if (!value || typeof value !== 'object') return value;
+  if (TYPED_ARRAY_TAG?.call(value) === 'Uint8Array')
+    return new Uint8Array(value as Uint8Array);
+  if (depth > V5_MAX_CBOR_DEPTH) throw new Error('Too many nested values.');
+  if (Array.isArray(value)) {
+    const items: unknown[] = [];
+    const { length } = value;
+    for (let i = 0; i < length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(value, i))
+        throw new Error('Sparse array.');
+      items.push(copyPlanValue(value[i], depth + 1));
+    }
+    return items;
+  }
+  if (isReparentedBuiltIn(value)) throw new Error('Not a plain object.');
+  // The prototype stays, so canonical CBOR still rejects a class instance.
+  const copy = Object.create(Object.getPrototypeOf(value)) as object;
+  for (const [key, item] of Object.entries(value)) {
+    Object.defineProperty(copy, key, {
+      configurable: true,
+      enumerable: true,
+      value: copyPlanValue(item, depth + 1),
+      writable: true,
+    });
+  }
+  return copy;
 }
 
 type Token = { type: 'word' | 'string' | 'equals'; value: string };
@@ -367,7 +423,7 @@ function lex(expression: string): Token[] {
       cursor++;
     const value = expression.slice(start, cursor);
     if (!/^[A-Za-z0-9_.*-]+$/u.test(value))
-      throw new Error(`Invalid V5 EQL token: ${value}.`);
+      throw new Error(invalidToken(value));
     tokens.push({ type: 'word', value });
   }
   return tokens;
@@ -385,7 +441,9 @@ function parseLiteral(token: Token | undefined): KnowledgeQueryScalarV1 {
   if (!token) throw new Error('V5 EQL WHERE requires a literal.');
   if (token.type === 'string') return normalizeQueryText(token.value);
   if (token.type !== 'word')
-    throw new Error('V5 EQL WHERE requires a scalar literal.');
+    throw new Error(
+      'V5 EQL WHERE requires a scalar literal. Write one "=" and no "==".'
+    );
   if (token.value === 'true') return true;
   if (token.value === 'false') return false;
   if (token.value === 'null') return null;
@@ -393,7 +451,48 @@ function parseLiteral(token: Token | undefined): KnowledgeQueryScalarV1 {
     const value = Number(token.value);
     if (Number.isSafeInteger(value)) return value;
   }
-  throw new Error(`Invalid V5 EQL literal: ${token.value}.`);
+  throw new Error(
+    `Invalid V5 EQL literal: ${token.value}. Use "text" in double quotes, a whole number, true, false or null.`
+  );
+}
+
+// The messages below start with what was found and add how to write it.
+
+function unsupportedField(name: string, token: Token | undefined): string {
+  const field = token?.value ?? '';
+  const message = `Unsupported V5 EQL ${name}: ${field}.`;
+  if (token?.type === 'string')
+    return `${message} Write the field without quotes.`;
+  // A misplaced word of the grammar is not a metadata name.
+  const inMeta = /^(meta|not|and|or|join|where|search|order|limit)$/iu.test(
+    field
+  )
+    ? ''
+    : `meta.${field}`;
+  return `${message} Use id, kind or ${isSupportedField(inMeta) ? inMeta : 'meta.<name>'}.`;
+}
+
+/** A valid word where the query should have ended. */
+function unexpectedToken(token: Token): string {
+  const message = `Unexpected V5 EQL token: ${token.value}.`;
+  if (
+    ['JOIN', 'WHERE', 'SEARCH', 'ORDER', 'LIMIT'].some((w) => isWord(token, w))
+  )
+    return `${message} Write the clauses in this order: FROM, JOIN, WHERE, SEARCH, ORDER BY, LIMIT.`;
+  if (isWord(token, 'OR'))
+    return `${message} V5 EQL has no OR: run one query for each alternative.`;
+  return message;
+}
+
+/** Characters that no V5 EQL word can have. */
+function invalidToken(value: string): string {
+  const message = `Invalid V5 EQL token: ${value}.`;
+  if (/['`\u2018-\u201f\u00ab\u00bb]/u.test(value))
+    return `${message} Write text in double quotes, for example "refund policy", and names without quotes.`;
+  if (/^[<>!~]/u.test(value))
+    return `${message} V5 EQL compares only with "=".`;
+  if (value.endsWith(';')) return `${message} Leave out the semicolon.`;
+  return message;
 }
 
 function isSupportedField(field: string): boolean {
@@ -413,12 +512,57 @@ function normalizeQueryText(value: string): string {
 function scalarKey(value: KnowledgeQueryScalarV1): string {
   return value === null ? 'null:' : `${typeof value}:${String(value)}`;
 }
+/**
+ * A built-in whose prototype was replaced, such as an Error or a WeakRef with
+ * a null prototype. A copy of its fields would pass as a plain object.
+ */
+function isReparentedBuiltIn(value: object): boolean {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== null && prototype !== Object.prototype) return false;
+  if (!isPlainObject(value)) return true;
+  // Other built-ins throw here, and so does a plain object.
+  const brands: Array<() => unknown> = [
+    () => WeakRef.prototype.deref.call(value as never),
+    () => FinalizationRegistry.prototype.unregister.call(value as never, {}),
+  ];
+  return brands.some((read) => {
+    try {
+      read();
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
 function compareUtf8Text(left: string, right: string): number {
   const a = getTextEncoder().encode(left);
   const b = getTextEncoder().encode(right);
   for (let index = 0; index < Math.min(a.length, b.length); index++)
     if (a[index] !== b[index]) return a[index] - b[index];
   return a.length - b.length;
+}
+
+/**
+ * An optional plan field that is undefined means the same as a missing one,
+ * but canonical CBOR has no undefined. Other plans are returned unchanged, so
+ * canonical CBOR still rejects a class instance or a built-in such as a Map.
+ */
+export function omitUndefinedPlanFields(
+  plan: KnowledgeQueryPlanV1
+): KnowledgeQueryPlanV1 {
+  let fields: [string, unknown][];
+  try {
+    const prototype: unknown = Object.getPrototypeOf(plan);
+    if (prototype !== Object.prototype && prototype !== null) return plan;
+    if (isReparentedBuiltIn(plan)) return plan;
+    fields = Object.entries(plan);
+  } catch {
+    throw new Error('Malformed V5 query plan.');
+  }
+  const defined = fields.filter(([, value]) => value !== undefined);
+  return defined.length === fields.length
+    ? plan
+    : (Object.fromEntries(defined) as KnowledgeQueryPlanV1);
 }
 
 function assertExecutablePlan(plan: KnowledgeQueryPlanV1): void {
@@ -469,7 +613,8 @@ function checkPlan(plan: KnowledgeQueryPlanV1): void {
       !term ||
       typeof term.text !== 'string' ||
       term.text.length === 0 ||
-      typeof term.phrase !== 'boolean'
+      typeof term.phrase !== 'boolean' ||
+      ![undefined, true].includes(term.substring)
     )
       throw new Error('Malformed V5 text query term.');
   }
@@ -479,7 +624,7 @@ function matchesPlan(
   object: KnowledgeObjectV1,
   plan: KnowledgeQueryPlanV1
 ): boolean {
-  if (plan.kind !== null && object.kind !== plan.kind) return false;
+  if (plan.kind !== null && !sameKind(object.kind, plan.kind)) return false;
   for (const filter of plan.filters) {
     const actual =
       filter.field === 'id'
@@ -492,8 +637,10 @@ function matchesPlan(
   if (plan.textQuery) return matchesTextQuery(object, plan.textQuery);
   if (plan.search !== null) {
     const text = normalizeQueryText(getTextDecoder().decode(object.bytes));
-    if (!plan.search.split(' ').every((term) => text.includes(term)))
-      return false;
+    // The parser stores normalized text, but a caller can write the plan.
+    // Text that is only white space has no terms, so it stays as it is.
+    const terms = (normalizeQueryText(plan.search) || plan.search).split(' ');
+    if (!terms.every((term) => text.includes(term))) return false;
   }
   return true;
 }
@@ -573,14 +720,21 @@ function termHits(
   let matched = 0;
   let occurrences = 0;
   for (const term of terms) {
-    const count = wholeWordCount(text, term.text);
+    const count = wordCount(text, term.text, term.substring === true);
     if (count > 0) matched += 1;
     occurrences += count;
   }
   return { matched, occurrences };
 }
 
-function wholeWordCount(text: string, term: string): number {
+function cutsRun(left: string, right: string): boolean {
+  return (
+    (/\p{N}$/u.test(left) && /^\p{N}/u.test(right)) ||
+    (/\p{Ll}\p{M}*$/u.test(left) && /^\p{Ll}/u.test(right))
+  );
+}
+
+function wordCount(text: string, term: string, substring: boolean): number {
   const needle = normalizeQueryText(term);
   const haystack = normalizeQueryText(text);
   if (!needle) return 0;
@@ -595,7 +749,12 @@ function wholeWordCount(text: string, term: string): number {
     const afterIndex = index + needle.length;
     const before = haystack.slice(Math.max(0, index - 2), index);
     const after = haystack.slice(afterIndex, afterIndex + 2);
-    if (!/(?:\p{L}|\p{M})$/u.test(before) && !/^(?:\p{L}|\p{M})/u.test(after))
+    if (
+      substring
+        ? // Do not cut a number or a word: `1월` is not in `11월`, `api` not in rapid.
+          !cutsRun(before, needle) && !cutsRun(needle, after)
+        : !/(?:\p{L}|\p{M})$/u.test(before) && !/^(?:\p{L}|\p{M})/u.test(after)
+    )
       count += 1;
     from = index + 1;
   }
@@ -617,7 +776,7 @@ function resolveJoins(
     const matches = objects
       .filter(
         (candidate) =>
-          (join.kind === null || candidate.kind === join.kind) &&
+          (join.kind === null || sameKind(candidate.kind, join.kind)) &&
           isScalar(left) &&
           sameScalar(queryField(candidate, join.rightField), left)
       )
@@ -627,6 +786,11 @@ function resolveJoins(
     joined.push(...matches);
   }
   return [...new Set(joined)].sort(compareUtf8Text);
+}
+
+// The parser lowercases a kind, so the stored kind cannot be compared as is.
+function sameKind(actual: string, expected: string): boolean {
+  return actual === expected || actual.toLowerCase() === expected.toLowerCase();
 }
 
 function queryField(object: KnowledgeObjectV1, field: string): unknown {
@@ -681,15 +845,5 @@ function sameScalar(actual: unknown, expected: unknown): boolean {
     (typeof actual === 'number' &&
       typeof expected === 'number' &&
       Object.is(actual, expected))
-  );
-}
-function isKnowledgeImage(
-  input: KnowledgeImageV5 | ArrayBufferLike | Uint8Array
-): input is KnowledgeImageV5 {
-  return (
-    typeof input === 'object' &&
-    input !== null &&
-    'stateRoot' in input &&
-    'objects' in input
   );
 }

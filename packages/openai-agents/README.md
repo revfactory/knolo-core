@@ -10,16 +10,29 @@ or newer. Knolo does not call a model. The host owns the model and passes the
 tools to it.
 
 ```js
+import { Agent } from '@openai/agents';
 import { knoloTools } from '@knolo/openai-agents';
 
 const tools = await knoloTools(config);
+const agent = new Agent({
+  name: 'Knowledge reader',
+  instructions: 'Answer from knolo_search hits only.',
+  tools: Object.values(tools),
+});
 ```
+
+`knoloTools` returns an object with one entry per tool name. `Agent` takes an
+array, so pass `Object.values(tools)`. A run with the object itself fails with
+`this.tools is not iterable`.
 
 `knoloTools` accepts the same object as `knolo-mcp.json`. Paths are absolute.
 A bad image pin, graph pin, or policy root throws before any tool is
 returned. `loadKnoloOpenAIAgentsConfigFile(path)` reads an absolute config
 file. A relative path throws `QUERY_INVALID: Knolo config path must be absolute.`
 Invalid JSON throws `IMAGE_INVALID: Knolo config is not valid JSON.`
+
+The MCP server's `sessionId` and `autoRebuild` fields are accepted and not
+used. Receipts have no session id, and no rebuild command runs.
 
 This function does not watch files. After a pin change, call `knoloTools`
 again. A server started from `@knolo/mcp` with a config path is the one that

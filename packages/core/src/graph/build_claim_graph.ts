@@ -6,8 +6,8 @@ import {
   finalizeGraph,
   normalizeClaimLabel,
 } from './claim_graph.js';
+import { hasBuiltInSlot } from '../utils/builtin_slots.js';
 import type { ClaimEdge, ClaimGraph, ClaimNode } from './claim_graph.js';
-import { PROMISE_THEN } from '../utils/promise_then.js';
 function cmpStr(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -15,10 +15,13 @@ function cmpStr(a: string, b: string): number {
 // The subject is lazy so it ends at the first "is" or "are". A greedy subject
 // would run on to the last one: "Paris is a city that is in France." gave the
 // subject "Paris is a city that".
-const DEF_RE = /^([A-Za-z0-9 _-]{2,80}?)\s+(is|are)\s+(.{2,120})[.?!]/;
+const DEF_RE = /^([\p{L}\p{M}\p{N} _-]{2,80}?)\s+(is|are)\s+(.{2,120})[.?!]/u;
 const MD_LINK_RE = /\[([^\]]{1,200})\]\(([^)\s]{1,200})\)/g;
 const WIKI_RE = /\[\[([^\]]{1,200})\]\]/g;
 const HEADING_RE = /^(#{1,3})\s+(.+)$/gm;
+// A list item starts after its marker. With the marker, "- Rust is fast." gave the
+// subject "- rust" and "* Rust is fast." gave no subject.
+const LIST_MARKER_RE = /^(?:[-*+]|\d{1,9}[.)])\s+/;
 const STOPWORDS = new Set([
   'a',
   'an',
@@ -32,45 +35,8 @@ const STOPWORDS = new Set([
   'these',
   'those',
 ]);
-const NOOP = (): void => {};
 const HAS_OWN = Object.prototype.hasOwnProperty;
 const OBJECT_TO_STRING = Object.prototype.toString;
-const DATE_VALUE_OF = Date.prototype.valueOf;
-const MAP_HAS = Map.prototype.has;
-const SET_HAS = Set.prototype.has;
-const WEAK_MAP_HAS = WeakMap.prototype.has;
-const WEAK_SET_HAS = WeakSet.prototype.has;
-const WEAK_REF_DEREF =
-  typeof WeakRef === 'function' ? WeakRef.prototype.deref : undefined;
-const FINALIZATION_REGISTRY_UNREGISTER =
-  typeof FinalizationRegistry === 'function'
-    ? FinalizationRegistry.prototype.unregister
-    : undefined;
-const FINALIZATION_REGISTRY_PROBE: object = {};
-const REGEXP_EXEC = RegExp.prototype.exec;
-const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
-  ArrayBuffer.prototype,
-  'byteLength'
-)?.get;
-const SHARED_ARRAY_BUFFER_BYTE_LENGTH =
-  typeof SharedArrayBuffer === 'function'
-    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')
-        ?.get
-    : undefined;
-const DATA_VIEW_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
-  DataView.prototype,
-  'byteLength'
-)?.get;
-const TYPED_ARRAY_TAG = Object.getOwnPropertyDescriptor(
-  Object.getPrototypeOf(Uint8Array.prototype),
-  Symbol.toStringTag
-)?.get;
-const BOOLEAN_VALUE_OF = Boolean.prototype.valueOf;
-const NUMBER_VALUE_OF = Number.prototype.valueOf;
-const STRING_VALUE_OF = String.prototype.valueOf;
-const SYMBOL_VALUE_OF = Symbol.prototype.valueOf;
-const BIGINT_VALUE_OF =
-  typeof BigInt === 'function' ? BigInt.prototype.valueOf : undefined;
 const ERROR_IS_ERROR = (
   Error as unknown as { isError?: (value: unknown) => boolean }
 ).isError;
@@ -111,128 +77,7 @@ function hasExoticBrand(value: object): boolean {
   } catch {
     return true;
   }
-  if (TYPED_ARRAY_TAG) {
-    try {
-      if (TYPED_ARRAY_TAG.call(value) !== undefined) return true;
-    } catch {
-      // Non-TypedArray throws or returns undefined.
-    }
-  }
-  try {
-    DATE_VALUE_OF.call(value);
-    return true;
-  } catch {
-    /* not Date */
-  }
-  try {
-    MAP_HAS.call(value, undefined);
-    return true;
-  } catch {
-    /* not Map */
-  }
-  try {
-    SET_HAS.call(value, undefined);
-    return true;
-  } catch {
-    /* not Set */
-  }
-  try {
-    WEAK_MAP_HAS.call(value, value);
-    return true;
-  } catch {
-    /* not WeakMap */
-  }
-  try {
-    WEAK_SET_HAS.call(value, value);
-    return true;
-  } catch {
-    /* not WeakSet */
-  }
-  try {
-    REGEXP_EXEC.call(value, '');
-    return true;
-  } catch {
-    /* not RegExp */
-  }
-  try {
-    PROMISE_THEN.call(value, NOOP, NOOP);
-    return true;
-  } catch {
-    /* not Promise */
-  }
-  if (ARRAY_BUFFER_BYTE_LENGTH) {
-    try {
-      ARRAY_BUFFER_BYTE_LENGTH.call(value);
-      return true;
-    } catch {
-      /* not ArrayBuffer */
-    }
-  }
-  if (SHARED_ARRAY_BUFFER_BYTE_LENGTH) {
-    try {
-      SHARED_ARRAY_BUFFER_BYTE_LENGTH.call(value);
-      return true;
-    } catch {
-      /* not SharedArrayBuffer */
-    }
-  }
-  if (DATA_VIEW_BYTE_LENGTH) {
-    try {
-      DATA_VIEW_BYTE_LENGTH.call(value);
-      return true;
-    } catch {
-      /* not DataView */
-    }
-  }
-  try {
-    BOOLEAN_VALUE_OF.call(value);
-    return true;
-  } catch {
-    /* not Boolean */
-  }
-  try {
-    NUMBER_VALUE_OF.call(value);
-    return true;
-  } catch {
-    /* not Number */
-  }
-  try {
-    STRING_VALUE_OF.call(value);
-    return true;
-  } catch {
-    /* not String */
-  }
-  try {
-    SYMBOL_VALUE_OF.call(value);
-    return true;
-  } catch {
-    /* not Symbol */
-  }
-  if (BIGINT_VALUE_OF) {
-    try {
-      BIGINT_VALUE_OF.call(value);
-      return true;
-    } catch {
-      /* not BigInt */
-    }
-  }
-  if (WEAK_REF_DEREF) {
-    try {
-      WEAK_REF_DEREF.call(value);
-      return true;
-    } catch {
-      /* not WeakRef */
-    }
-  }
-  if (FINALIZATION_REGISTRY_UNREGISTER) {
-    try {
-      FINALIZATION_REGISTRY_UNREGISTER.call(value, FINALIZATION_REGISTRY_PROBE);
-      return true;
-    } catch {
-      /* not FinalizationRegistry */
-    }
-  }
-  return false;
+  return hasBuiltInSlot(value);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -240,6 +85,21 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return false;
   return !hasExoticBrand(value);
+}
+
+// A doc may be an instance of an application class (an ORM row, a parsed page) or come from
+// another realm, as in buildPack. Only its own fields are read, so the prototype does not matter.
+function isDocRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object') return false;
+  try {
+    return (
+      !Array.isArray(value) &&
+      !(Symbol.toStringTag in value) &&
+      !hasExoticBrand(value)
+    );
+  } catch {
+    return false; // A revoked Proxy.
+  }
 }
 
 export function buildClaimGraph(
@@ -277,7 +137,7 @@ export function buildClaimGraph(
       throw new TypeError('Claim graph docs must not contain sparse holes.');
     }
     const doc = docs[i];
-    if (!isPlainObject(doc)) {
+    if (!isDocRecord(doc)) {
       throw new TypeError('Each claim graph doc must be a plain object.');
     }
     const text = ownField(doc, 'text');
@@ -328,7 +188,7 @@ export function buildClaimGraph(
     for (const h of headingMatches) {
       const headingLabel = normalizeLabel(h[2] || '');
       const headingStart = h.index ?? 0;
-      const sentence = firstSentenceAfter(text, headingStart + h[0].length);
+      const sentence = beforeNextHeading(firstSentenceAfter(text, headingStart + h[0].length));
       if (sentence) {
         addEdge(
           local,
@@ -342,7 +202,7 @@ export function buildClaimGraph(
     }
 
     for (const sentence of splitSentences(text)) {
-      const m = sentence.match(DEF_RE);
+      const m = sentence.replace(LIST_MARKER_RE, '').match(DEF_RE);
       if (!m) continue;
       const subject = normalizeLabel(m[1]);
       if (!subject || isStopwordOnly(subject)) continue;
@@ -397,10 +257,28 @@ function normalizeLabel(input: string): string {
   return normalizeClaimLabel(input, 200);
 }
 
+// Headings, table rows, quotes, code fences, and rules. A list item can go on in the next line.
+const BLOCK_LINE_RE = /^\s*(?:#{1,6}\s|>|```|~~~|[-=*_]{3,}\s*$)|\|/;
+const LIST_ITEM_RE = /^\s*(?:[-*+]|\d{1,9}[.)])\s/;
+
+/** Keeps "\n" only between Markdown blocks. A line break inside a paragraph becomes a space. */
+function joinParagraphLines(text: string): string {
+  let fenced = false;
+  let paragraph = false;
+  const joined = text.replace(/\r\n/g, '\n').split('\n').map((line) => {
+    const block = line.trim().length === 0 || BLOCK_LINE_RE.test(line);
+    // Code is not joined, and "\r" does not end the block.
+    const gap = fenced ? '\r' : paragraph && !block && !LIST_ITEM_RE.test(line) ? ' ' : '\n';
+    if (/^\s*(?:```|~~~)/.test(line)) fenced = !fenced;
+    paragraph = !fenced && !block;
+    return gap + line;
+  });
+  return joined.join('').slice(1);
+}
+
 function splitSentences(text: string): string[] {
-  return text
-    .replace(/\r\n/g, '\n')
-    .split(/(?<=[.?!])\s+/)
+  return joinParagraphLines(text)
+    .split(/(?<=[.?!])\s+|\n/)
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -420,8 +298,19 @@ function firstSentenceAfter(text: string, startIdx: number): string {
     .replace(/^[^\n]*\n+/, '')
     .trim();
   if (!tail) return '';
-  const first = splitSentences(tail)[0] ?? '';
+  const first = tail.replace(/\r\n/g, '\n').split(/(?<=[.?!])\s+/, 1)[0];
   return sliceUtf16Safe(first, 240);
+}
+
+/** A section without a full stop ends at the next heading. A "#" line in a code block is a comment. */
+function beforeNextHeading(sentence: string): string {
+  const lines = sentence.split('\n');
+  let fenced = false;
+  const next = lines.findIndex((line, index) => {
+    if (/^\s*(?:```|~~~)/.test(line)) fenced = !fenced;
+    return index > 0 && !fenced && /^#{1,6}\s/.test(line);
+  });
+  return next < 0 ? sentence : lines.slice(0, next).join('\n');
 }
 
 function isStopwordOnly(subject: string): boolean {

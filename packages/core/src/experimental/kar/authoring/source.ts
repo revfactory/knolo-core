@@ -116,7 +116,7 @@ export class CegSourceBuilder {
         evidence,
         relations: [...base.relations, ...built.source.relations],
         bindings: [...base.bindings, ...built.source.bindings],
-        requirements: [...base.requirements, ...built.source.requirements],
+        requirements: joinRequirements(base.requirements, built.source.requirements),
       }),
       diagnostics: [],
     };
@@ -205,6 +205,12 @@ export function addCegBinding(source: CegSourceV1, binding: CegBindingSource): {
   };
 }
 
+/** Parts may declare the same requirement. A repeat inside one part stays, so the compiler still reports it. */
+function joinRequirements(base: string[], added: string[]): string[] {
+  const declared = new Set(base);
+  return [...base, ...added.filter((name) => !declared.has(name))];
+}
+
 export function mergeCegSources(parts: Array<CegSourceV1 | CegSourceFragment>): { source: CegSourceV1; diagnostics: CegDiagnostic[] } {
   let source: CegSourceV1 = {
     format: CEG_SOURCE_VERSION,
@@ -239,7 +245,7 @@ export function mergeCegSources(parts: Array<CegSourceV1 | CegSourceFragment>): 
         continue;
       }
       const concept = concepts[name];
-      if (concept) source = { ...source, concepts: { ...source.concepts, [name]: concept } };
+      if (concept) source.concepts[name] = concept;
     }
     const evidence = part.evidence && typeof part.evidence === 'object' && !Array.isArray(part.evidence) ? part.evidence : {};
     for (const alias of Object.keys(evidence).sort(compareText)) {
@@ -254,13 +260,13 @@ export function mergeCegSources(parts: Array<CegSourceV1 | CegSourceFragment>): 
         continue;
       }
       const selector = evidence[alias];
-      if (selector) source = { ...source, evidence: { ...source.evidence, [alias]: selector } };
+      if (selector) source.evidence[alias] = selector;
     }
     source = {
       ...source,
       relations: [...source.relations, ...(Array.isArray(part.relations) ? part.relations : [])],
       bindings: [...source.bindings, ...(Array.isArray(part.bindings) ? part.bindings : [])],
-      requirements: [...source.requirements, ...(Array.isArray(part.requirements) ? part.requirements : [])],
+      requirements: joinRequirements(source.requirements, Array.isArray(part.requirements) ? part.requirements : []),
     };
   }
   if (hasErrors(diagnostics)) {

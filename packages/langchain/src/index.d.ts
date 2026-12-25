@@ -18,9 +18,11 @@ export type KnoLoDocumentMetadata =
       id: KnowledgeQueryHitV1['objectId'];
       kind: KnowledgeQueryHitV1['kind'];
       score: 1;
-      source: null;
-      namespace: null;
+      source: string | null;
+      namespace: string | null;
       compatibility: 'knowledge-image-v5';
+      /** `partial` when no passage has every topic word of the query. */
+      match: 'all' | 'partial';
       v5Query: Pick<
         KnowledgeQueryResultV1,
         'version' | 'stateRoot' | 'planRoot' | 'resultRoot'

@@ -1,9 +1,10 @@
 import type { BuildInputDoc } from '../builder.js';
 import type { CortexV1 } from './cortex.js';
 import type { MemoryEngramV1 } from './engram.js';
-import { matchesMemoryLabels, validateMemoryLabels } from './label.js';
+import { isUnmatchableFilter, matchesMemoryLabels, readMemoryLabels, validateMemoryLabels } from './label.js';
 import { normalizeMemoryLabel } from './label.js';
 import { normalize } from '../tokenize.js';
+import { ERROR_STACK } from '../utils/error_stack.js';
 import { PROMISE_THEN } from '../utils/promise_then.js';
 
 export type ConsolidateMemoriesOptionsV1 = {
@@ -41,10 +42,6 @@ const NUMBER_VALUE_OF = Number.prototype.valueOf;
 const BOOLEAN_VALUE_OF = Boolean.prototype.valueOf;
 const BIGINT_VALUE_OF = BigInt.prototype.valueOf;
 const SYMBOL_VALUE_OF = Symbol.prototype.valueOf;
-const ERROR_STACK = Object.getOwnPropertyDescriptor(
-  Error.prototype,
-  'stack'
-)?.get;
 
 function hasIntrinsicSlot(
   fn: Function | undefined,
@@ -167,9 +164,19 @@ export function consolidateMemories(
   const minAgeMs = validateAgeOption(ownProp(opts, 'minAgeMs'), 'minAgeMs');
   const maxAgeMs = validateAgeOption(ownProp(opts, 'maxAgeMs'), 'maxAgeMs');
   const namespacePrefix = normalizeNamespacePrefix(ownProp(opts, 'namespacePrefix'));
-  const kindFilters = normalizeKindFilters(ownProp(opts, 'kind'));
-  const labelsFilter = validateMemoryLabels(ownProp(opts, 'labels') as string | readonly string[] | undefined);
-  const namespaceFilters = normalizeNamespaceFilters(ownProp(opts, 'namespace'));
+  const kinds = normalizeStringList(ownProp(opts, 'kind'), 'kind');
+  const kindFilters = normalizeKindFilters(kinds);
+  const labels = readMemoryLabels(ownProp(opts, 'labels') as string | readonly string[] | undefined);
+  const labelsFilter = validateMemoryLabels(labels);
+  const namespaces = normalizeStringList(ownProp(opts, 'namespace'), 'namespace');
+  const namespaceFilters = normalizeNamespaceFilters(namespaces);
+  if (
+    isUnmatchableFilter(kinds, kindFilters) ||
+    isUnmatchableFilter(labels, labelsFilter) ||
+    isUnmatchableFilter(namespaces, namespaceFilters)
+  ) {
+    return [];
+  }
 
   return memories
     .filter((memory) => {

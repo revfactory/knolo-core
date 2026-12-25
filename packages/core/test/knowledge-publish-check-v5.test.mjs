@@ -67,12 +67,25 @@ test('each widened secret pattern is a finding and the matched text is not copie
     ['aws-access-key', 'AKIAIOSFODNN7EXAMPLE'],
     ['aws-access-key', `ASIA${'IOSFODNN7EXAMPLE'}`],
     ['google-api-key', `AIza${'A'.repeat(35)}`],
+    ['google-api-key', `AIza${'A'.repeat(34)}-`],
+    ['google-api-key', `const key = "AIza${'A'.repeat(34)}-";`],
     ['slack-token', 'xoxb-1234567890-abcdef'],
     ['stripe-live-key', `sk_live_${'a'.repeat(16)}`],
     ['npm-token', `npm_${'a'.repeat(36)}`],
     ['gitlab-token', `glpat-${'a'.repeat(20)}`],
     ['ai-api-key', `sk-ant-api03-${'a'.repeat(40)}`],
     ['ai-api-key', `sk-proj-${'a'.repeat(40)}`],
+    ['ai-api-key', `sk-${'a'.repeat(20)}T3BlbkFJ${'b'.repeat(20)}`],
+    ['ai-api-key', `sk-svcacct-${'a'.repeat(74)}T3BlbkFJ${'b_-'.repeat(24)}cc`],
+    ['ai-api-key', `sk-admin-${'a_-'.repeat(19)}aT3BlbkFJ${'b'.repeat(58)}`],
+    ['ai-api-key', `sk-or-v1-${'0a'.repeat(32)}`],
+    ['ai-api-key', `HF: hf_${'aB'.repeat(17)}.`],
+    ['ai-api-key', `gsk_${'aB3d'.repeat(13)}`],
+    ['ai-api-key', `xai-${'aB3d'.repeat(20)}`],
+    ['ai-api-key', `pplx-${'aB3d'.repeat(12)}`],
+    ['pypi-token', `password = pypi-AgEIcHlwaS5vcmc${'C-_a'.repeat(30)}`],
+    ['pypi-token', `pypi-AgENdGVzdC5weXBpLm9yZ${'C-_a'.repeat(30)}`],
+    ['slack-app-token', `xapp-1-A012ABCDEFG-1234567890123-${'0a'.repeat(32)}`],
     [
       'slack-webhook',
       `https://hooks.slack.com/services/T00000000/B00000000/${'X'.repeat(24)}`,
@@ -97,6 +110,21 @@ test('each widened secret pattern is a finding and the matched text is not copie
   }
 });
 
+test('an exported PGP private key block is a finding and a public one is not', () => {
+  const block = (kind) =>
+    `Release signing key:\n\n-----BEGIN PGP ${kind} KEY BLOCK-----\n\nlQdGBGX\n-----END PGP ${kind} KEY BLOCK-----`;
+  const secret = block('PRIVATE');
+  assert.deepEqual(matchKnowledgePublishSecretsV5(secret), ['private-key']);
+  const report = check(image({ text: secret }));
+  assert.equal(report.ok, false);
+  assert.deepEqual(
+    report.findings.map((finding) => finding.detail),
+    ['matched private-key']
+  );
+  assert.deepEqual(matchKnowledgePublishSecretsV5(block('PUBLIC')), []);
+  assert.equal(check(image({ text: block('PUBLIC') })).ok, true);
+});
+
 test('ordinary key lines and secret words in prose are not findings', () => {
   const report = check(
     image({
@@ -105,6 +133,24 @@ test('ordinary key lines and secret words in prose are not findings', () => {
   );
   assert.equal(report.ok, true);
   assert.equal(report.findings.length, 0);
+});
+
+test('names that share a prefix with a token are not secrets', () => {
+  const lines = [
+    'from huggingface_hub import hf_hub_download, snapshot_download',
+    'hf_hub_enable_hf_transfer_for_faster_downloads = True',
+    'Create a token that starts with hf_, sk-or-v1- or gsk_ and keep it safe.',
+    `hf_${'a'.repeat(33)} hf_${'a'.repeat(35)}`,
+    '<div class="sk-folding-cube sk-estimator-doc-link sk-toggleable__content">',
+    'model: xai-grok-4-fast-reasoning-latest-with-a-long-deployment-name',
+    'model: pplx-7b-online',
+    'pip install pypi-attestations pypi-simple',
+    'Socket Mode needs an app-level token (xapp-1-A012ABCDEFG-1234567890123).',
+  ];
+  for (const line of lines) {
+    assert.deepEqual(matchKnowledgePublishSecretsV5(line), [], line);
+  }
+  assert.equal(check(image({ text: lines.join('\n') })).ok, true);
 });
 
 test('tokenizer and token-count constants in code samples are not secrets', () => {
@@ -130,6 +176,45 @@ test('tokenizer and token-count constants in code samples are not secrets', () =
     'TOKEN=abc123def456',
   ]) {
     assert.deepEqual(matchKnowledgePublishSecretsV5(sample), ['env-secret'], sample);
+  }
+});
+
+test('a secret variable set to an empty string or read from the environment is not a finding', () => {
+  const lines = [
+    '```bash',
+    'API_KEY=""',
+    "export GITHUB_TOKEN=''",
+    'API_KEY=$OPENAI_API_KEY',
+    'OPENAI_API_KEY="${OPENAI_API_KEY:-}"',
+    '```',
+    '```python',
+    'OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]',
+    "API_KEY = os.environ.get('API_KEY')",
+    'DATABASE_URL = os.getenv("DATABASE_URL", "")',
+    '```',
+  ];
+  for (const line of lines) {
+    assert.deepEqual(matchKnowledgePublishSecretsV5(line), [], line);
+  }
+  const report = check(image({ text: lines.join('\r\n') }));
+  assert.equal(report.ok, true);
+  assert.equal(report.findings.length, 0);
+  for (const sample of [
+    'API_KEY="abc123def456"',
+    'API_KEY=${API_KEY:-abc123def456}',
+    'API_KEY = os.getenv("API_KEY", "abc123def456")',
+    'API_KEY = os.getenv("abc123def456")',
+    'DB_PASSWORD=$ecret123',
+    'DATABASE_URL="postgres://$DB_USER:abc123@localhost/db"',
+    'API_KEY=""\nDB_PASSWORD=abc123def456',
+    // Takes milliseconds. It would be minutes if the spaces could match twice.
+    `API_KEY=""${' '.repeat(200_000)}x`,
+  ]) {
+    assert.deepEqual(
+      matchKnowledgePublishSecretsV5(sample),
+      ['env-secret'],
+      sample.slice(0, 80)
+    );
   }
 });
 
@@ -163,6 +248,37 @@ test('an email or home path in a chunk header is refused', () => {
     homed.findings.some((finding) => finding.code === 'path'),
     true
   );
+});
+
+test('a home path is found in every ordinary spelling', () => {
+  const homePaths = (source) =>
+    check(image({ meta: { source } })).findings.filter(
+      (finding) => finding.code === 'home-path'
+    ).length;
+  for (const source of [
+    'file:///home/ada/notes.md',
+    'file:///Users/ada/notes.md',
+    'file:/home/ada/notes.md',
+    'file://localhost/home/ada/notes.md',
+    'file:///C:/Users/ada/notes.md',
+    'file:///c%3A/Users/ada/notes.md',
+    '/mnt/c/Users/ada/notes.md',
+    '/c/Users/ada/notes.md',
+    'c:\\users\\ada\\notes.md',
+    '[notes](file:///home/ada/notes.md)',
+  ]) {
+    assert.equal(homePaths(source), 1, source);
+  }
+  for (const source of [
+    'https://example.com/home/ada',
+    'https://example.com/c/Users/list',
+    'file:///srv/docs/notes.md',
+    'docs/home/start.md',
+    'src/Users/index.ts',
+    'GET /users/{id}',
+  ]) {
+    assert.equal(homePaths(source), 0, source);
+  }
 });
 
 test('chunk paths must be relative for a box image', () => {
@@ -389,6 +505,36 @@ test('a finding omits chunk paths and scopes that match credential rules', () =>
   assert.equal(JSON.stringify(report).includes(marker), false);
 });
 
+test('a bearer token is found whatever the case of the scheme name', () => {
+  const token = 'SyntheticFixtureOnly.12345-abcde';
+  for (const text of [
+    `Authorization: Bearer ${token}`,
+    `Authorization: bearer ${token}`,
+    `curl -H "authorization: bearer ${token}" https://api.example.com/v1`,
+    `AUTHORIZATION: BEARER ${token}`,
+  ]) {
+    assert.deepEqual(matchKnowledgePublishSecretsV5(text), ['bearer-token']);
+    const report = check(image({ text }));
+    assert.equal(report.ok, false, text);
+    assert.deepEqual(
+      report.findings.map((finding) => finding.detail),
+      ['matched bearer-token']
+    );
+    assert.equal(JSON.stringify(report).includes(token), false, text);
+  }
+
+  for (const text of [
+    'Send a bearer token with every request.',
+    'The response says token_type: bearer and expires_in: 3600.',
+    'Authorization: bearer <token>',
+    'authorization: bearer $ACCESS_TOKEN',
+    'Read about bearer authentication/authorization first.',
+  ]) {
+    assert.deepEqual(matchKnowledgePublishSecretsV5(text), [], text);
+    assert.equal(check(image({ text })).ok, true, text);
+  }
+});
+
 test('memory and transcripts need an explicit allow', () => {
   const built = image({ scope: 'memory', path: 'topics/note.md' });
   const refused = check(built);
@@ -476,6 +622,10 @@ test('matchKnowledgePublishSecretsV5 matches every shared rule without copying s
     ['npm-token', `npm_${'a'.repeat(36)}`],
     ['gitlab-token', `glpat-${'a'.repeat(20)}`],
     ['ai-api-key', `sk-ant-api03-${'a'.repeat(40)}`],
+    ['ai-api-key', `sk-or-v1-${'0a'.repeat(32)}`],
+    ['ai-api-key', `hf_${'aB'.repeat(17)}`],
+    ['pypi-token', `pypi-AgEIcHlwaS5vcmc${'C-_a'.repeat(30)}`],
+    ['slack-app-token', `xapp-1-A012ABCDEFG-1234567890123-${'0a'.repeat(32)}`],
     [
       'slack-webhook',
       `https://hooks.slack.com/services/T00000000/B00000000/${'X'.repeat(24)}`,

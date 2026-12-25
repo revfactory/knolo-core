@@ -14,6 +14,7 @@ import {
   type KnowledgeQueryHitV1,
   type KnowledgeQueryResultV1,
 } from './knowledge_query_v5.js';
+import { ERROR_STACK } from './utils/error_stack.js';
 import { PROMISE_THEN } from './utils/promise_then.js';
 
 export type KnowledgePolicyActionV1 = 'query' | 'read';
@@ -62,10 +63,6 @@ const NUMBER_VALUE_OF = Number.prototype.valueOf;
 const BOOLEAN_VALUE_OF = Boolean.prototype.valueOf;
 const BIGINT_VALUE_OF = BigInt.prototype.valueOf;
 const SYMBOL_VALUE_OF = Symbol.prototype.valueOf;
-const ERROR_STACK = Object.getOwnPropertyDescriptor(
-  Error.prototype,
-  'stack'
-)?.get;
 
 function hasIntrinsicSlot(
   fn: Function | undefined,
@@ -249,7 +246,9 @@ function snapshotPlainTree(value: unknown, seen = new WeakSet<object>()): unknow
 }
 
 function authorizeHit(hit: KnowledgeQueryHitV1, policy: KnowledgePolicyV1, principal: string, action: KnowledgePolicyActionV1): boolean {
-  const matches = (policy.rules ?? []).filter((rule) => rule.action === action && (rule.principal === undefined || rule.principal === principal) && (rule.kind === undefined || rule.kind.toLowerCase() === hit.kind));
+  // The policy root folds the case of a rule kind, so fold the stored kind too.
+  const kind = hit.kind.toLowerCase();
+  const matches = (policy.rules ?? []).filter((rule) => rule.action === action && (rule.principal === undefined || rule.principal === principal) && (rule.kind === undefined || rule.kind.toLowerCase() === kind));
   if (matches.some((rule) => rule.effect === 'deny')) return false;
   if (matches.some((rule) => rule.effect === 'allow')) return true;
   return policy.default === 'allow';

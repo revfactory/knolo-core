@@ -112,7 +112,7 @@ function copyNonDetachedUint8Array(value: unknown): Uint8Array | null {
   }
 }
 import { mountPackFromBuffer } from './pack.runtime.js';
-import { inspectPackV4 } from './pack.v4.js';
+import { PACK_V4_MAGIC, inspectPackV4 } from './pack.v4.js';
 import { sha256Hex } from './utils/sha256.js';
 import { getTextDecoder, getTextEncoder } from './utils/utf8.js';
 import {
@@ -290,6 +290,35 @@ export type CreateKnowledgeImageOptions = {
   baseImage?: KnowledgeImageV5;
 };
 
+const POLICY_FIELDS: readonly string[] = ['version', 'default', 'rules'];
+const POLICY_RULE_FIELDS: readonly string[] = [
+  'effect',
+  'action',
+  'principal',
+  'kind',
+];
+
+/**
+ * Rejects fields that KIP-0008 does not define. With a misspelled `principal`
+ * or `kind`, a rule would apply to every principal or to every object.
+ */
+export function assertPolicyFields(
+  value: object,
+  part: 'policy' | 'policy rule'
+): void {
+  const known = part === 'policy' ? POLICY_FIELDS : POLICY_RULE_FIELDS;
+  let unknown: string | undefined;
+  try {
+    unknown = Object.keys(value).find((key) => !known.includes(key));
+  } catch {
+    throw new Error(`The fields of a V5 ${part} cannot be read.`);
+  }
+  if (unknown !== undefined)
+    throw new Error(
+      `Unknown field ${JSON.stringify(unknown)} in a V5 ${part}. Known fields: ${known.join(', ')}.`
+    );
+}
+
 /** Canonical policy root. An empty rule set preserves the V5 default-root form. */
 function policyRoot(policy: KnowledgePolicyV1): Digest {
   if (
@@ -297,6 +326,7 @@ function policyRoot(policy: KnowledgePolicyV1): Digest {
     (policy.default !== 'allow' && policy.default !== 'deny')
   )
     throw new Error('Unsupported V5 policy.');
+  assertPolicyFields(policy, 'policy');
   const rules = policy.rules ?? [];
   for (const rule of rules) {
     if (
@@ -304,6 +334,7 @@ function policyRoot(policy: KnowledgePolicyV1): Digest {
       (rule.action !== 'query' && rule.action !== 'read')
     )
       throw new Error('Invalid V5 policy rule.');
+    assertPolicyFields(rule, 'policy rule');
     if (
       rule.principal !== undefined &&
       (!rule.principal || typeof rule.principal !== 'string')
@@ -344,6 +375,84 @@ function policyRuleKey(rule: KnowledgePolicyRuleV1): string {
   return `${rule.effect}\0${rule.action}\0${rule.principal ?? ''}\0${rule.kind?.toLowerCase() ?? ''}`;
 }
 
+/**
+ * Encode a new object for its id. The encoder does not know which object it was
+ * given, so on failure the error names the object, the field and the value.
+ */
+function encodeNewObject(body: CborValue, index: number): Uint8Array {
+  try {
+    return canonicalCbor(body);
+  } catch (error) {
+    let message: string | undefined;
+    try {
+      // Metadata can hold a getter that throws anything: only an encoder error
+      // is explained.
+      const reason = error instanceof Error ? error.message : '';
+      if (reason.includes('V5 CBOR'))
+        message = explainEncodingError(body, `objects[${index}]`, reason);
+    } catch {
+      // The error or the value cannot be read again: pass the error on.
+    }
+    throw message === undefined ? error : new Error(message);
+  }
+}
+
+/**
+ * Go down from a value that cannot be encoded to the innermost one. The caller
+ * catches everything that reading a foreign value throws here.
+ */
+function explainEncodingError(
+  value: unknown,
+  path: string,
+  reason: string,
+  seen = new Set<unknown>()
+): string {
+  if (!seen.has(value)) {
+    seen.add(value);
+    for (const [step, child] of childValues(value)) {
+      try {
+        canonicalCbor(child as CborValue);
+      } catch (error) {
+        return explainEncodingError(
+          child,
+          path + step,
+          (error as Error).message,
+          seen
+        );
+      }
+    }
+  }
+  return `${path} (${nameValue(value)}) cannot be stored: ${reason}`;
+}
+
+/** One value at a time: a sparse array can have a length of 4 billion. */
+function* childValues(value: unknown): Generator<[string, unknown]> {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      // The encoder refuses the array for this hole.
+      if (!Object.prototype.hasOwnProperty.call(value, i)) return;
+      yield [`[${i}]`, value[i]];
+    }
+    return;
+  }
+  if (typeof value !== 'object' || value === null) return;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return;
+  for (const [key, item] of Object.entries(value))
+    yield [
+      /^[A-Za-z_$][\w$]*$/.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`,
+      item,
+    ];
+}
+
+function nameValue(value: unknown): string {
+  if (typeof value === 'number')
+    return Object.is(value, -0) ? '-0' : String(value);
+  if (typeof value !== 'object' || value === null) return typeof value;
+  const name = (value.constructor as { name?: unknown } | undefined)?.name;
+  return typeof name === 'string' && name !== '' ? name : 'object';
+}
+
 export type KnowledgeImageVerification = {
   valid: true;
   stateRoot: Digest;
@@ -362,10 +471,22 @@ export function isKnowledgeImageV5(
   );
 }
 
+// new Uint8Array() turns text, undefined and plain objects into no bytes at
+// all, so the image would verify although the content is gone.
+export function copyObjectBytes(value: unknown, label: string): Uint8Array {
+  const copy = copyNonDetachedUint8Array(value);
+  if (copy) return copy;
+  throw new TypeError(
+    `${label} must be a Uint8Array. Use new TextEncoder().encode(text) for text.`
+  );
+}
+
 export function createKnowledgeImageV5(
   options: CreateKnowledgeImageOptions
 ): KnowledgeImageV5 {
   const base = options.baseImage;
+  // The place in options.objects, for an error about one of them.
+  let position = 0;
   const actor =
     options.actor ?? (base ? 'knolo-transaction' : 'knolo-migration');
   const parents = options.parents
@@ -373,16 +494,18 @@ export function createKnowledgeImageV5(
     : base
       ? [base.commitDigest, ...(options.additionalParents ?? [])]
       : [];
-  const newObjects = options.objects.map((input) => {
-    const bytes = new Uint8Array(input.bytes);
+  const newObjects = options.objects.map((input, index) => {
+    const bytes = copyObjectBytes(input.bytes, `objects[${index}].bytes`);
     const body = {
       kind: input.kind,
       bytes,
       meta: input.meta as unknown as CborValue,
     } as CborValue;
-    const id = input.id ?? digestDomain('object', canonicalCbor(body));
-    if (id !== digestDomain('object', canonicalCbor(body)))
+    const id =
+      input.id ?? digestDomain('object', encodeNewObject(body, position));
+    if (id !== digestDomain('object', encodeNewObject(body, position)))
       throw new Error('Object id does not match canonical payload.');
+    position += 1;
     return {
       id,
       kind: input.kind,
@@ -933,17 +1056,25 @@ export async function migrateV4ToV5(
 function parseKnowledgeImage(
   bytes: Uint8Array
 ): Omit<KnowledgeImageV5, 'bytes'> {
+  const magic = getTextDecoder().decode(bytes.slice(0, 8));
+  if (magic === PACK_V4_MAGIC)
+    throw new Error(
+      'Invalid V5 image magic: this is a V4 pack. Open it with mountPack(), or convert it with migrateV4ToV5().'
+    );
   if (
     bytes.length <
     KNOWLEDGE_IMAGE_V5_HEADER_SIZE + KNOWLEDGE_IMAGE_V5_SUPERBLOCK_SIZE * 2
   )
     throw new Error('Invalid V5 image: truncated header.');
-  if (getTextDecoder().decode(bytes.slice(0, 8)) !== KNOWLEDGE_IMAGE_V5_MAGIC)
+  if (magic !== KNOWLEDGE_IMAGE_V5_MAGIC)
     throw new Error('Invalid V5 image magic.');
   const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // No digest covers the header, so its flags and reserved field must be 0.
   if (
     header.getUint16(8, true) !== KNOWLEDGE_IMAGE_V5_VERSION ||
-    header.getUint16(12, true) !== KNOWLEDGE_IMAGE_V5_SUPERBLOCK_SIZE
+    header.getUint16(10, true) !== 0 ||
+    header.getUint16(12, true) !== KNOWLEDGE_IMAGE_V5_SUPERBLOCK_SIZE ||
+    header.getUint16(14, true) !== 0
   )
     throw new Error('Unsupported V5 image header.');
   const candidates = (['A', 'B'] as const)
@@ -1400,7 +1531,8 @@ function asDigestRecord(value: CborValue | undefined): Record<string, Digest> {
     Object.entries(record).map(([key, item]) => [key, asDigest(item)])
   );
 }
-function asBytes(input: ArrayBufferLike | Uint8Array): Uint8Array {
+/** Copies image bytes. Everything but a real, attached byte buffer throws. */
+export function asBytes(input: ArrayBufferLike | Uint8Array): Uint8Array {
   const copiedU8 = copyNonDetachedUint8Array(input);
   if (copiedU8 !== null) return copiedU8;
   if (isRealArrayBuffer(input)) {

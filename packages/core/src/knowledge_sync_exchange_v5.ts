@@ -1,3 +1,4 @@
+import { isPromiseAnswer } from './utils/promise_answer.js';
 import {
   decodeKnowledgeSyncResponseV1,
   encodeKnowledgeSyncRequestV1,
@@ -25,6 +26,7 @@ import {
   type KnowledgeSyncRequestV1,
   type KnowledgeSyncResponseV1,
 } from './knowledge_sync_protocol_v5.js';
+import { callOnHost } from './utils/host_callback.js';
 import { PROMISE_THEN } from './utils/promise_then.js';
 
 // String() throws for a null-prototype object; keep the intended error.
@@ -38,6 +40,7 @@ function describeValue(value: unknown): string {
 
 export type KnowledgeSyncReplayCacheOptionsV1 = {
   maxEntries?: number;
+  /** Must have saved the state when it returns; a Promise is refused. */
   onChange?: (state: KnowledgeSyncReplayStateV1) => void;
 };
 
@@ -122,7 +125,10 @@ export class KnowledgeSyncReplayCacheV1 {
   }
 
   private commit(next: Map<Digest, number>): void {
-    if (this.onChange) this.onChange(replayState(this.maxEntries, next));
+    if (this.onChange) {
+      const answer: unknown = this.onChange(replayState(this.maxEntries, next));
+      if (isPromiseAnswer(answer)) throw new Error('V5 sync replay cache onChange returned a Promise. It must save the entries before it returns; the cache keeps its old entries.');
+    }
     this.entries.clear();
     for (const [requestId, expiresAt] of next) this.entries.set(requestId, expiresAt);
   }
@@ -131,6 +137,14 @@ export class KnowledgeSyncReplayCacheV1 {
 export function serializeKnowledgeSyncReplayStateV1(state: KnowledgeSyncReplayStateV1): Uint8Array {
   const snapped = validateReplayState(state);
   return encodeReplayStateSnapshot(snapped);
+}
+
+/**
+ * Internal, for the durable replay store: `state` comes from a KnowledgeSyncReplayCacheV1, which makes a new object for
+ * each entry. So only the slow test for built-in objects is left out. Every value, the order, and the root are checked.
+ */
+export function serializeCachedKnowledgeSyncReplayStateV1(state: KnowledgeSyncReplayStateV1): Uint8Array {
+  return encodeReplayStateSnapshot(validateReplayState(state, isObject));
 }
 
 export function deserializeKnowledgeSyncReplayStateV1(bytes: Uint8Array): KnowledgeSyncReplayStateV1 {
@@ -170,7 +184,9 @@ export type KnowledgeSyncTransportV1 = {
   request: (requestBytes: Uint8Array) => ArrayBufferLike | Uint8Array | Promise<ArrayBufferLike | Uint8Array>;
 };
 
-export type KnowledgeSyncTransportExchangeOptionsV1 = KnowledgeSyncExchangeAsyncVerificationOptionsV1 & {
+export type KnowledgeSyncTransportExchangeOptionsV1 = Omit<KnowledgeSyncExchangeAsyncVerificationOptionsV1, 'now'> & {
+  /** A clock is read once for the request and again when the transport returns. */
+  now: number | (() => number);
   transport: KnowledgeSyncTransportV1;
 };
 
@@ -185,7 +201,11 @@ export type KnowledgeSyncImageTransportV1 = {
   requestImage: (requestBytes: Uint8Array) => { responseBytes: ArrayBufferLike | Uint8Array; imageBytes: ArrayBufferLike | Uint8Array } | Promise<{ responseBytes: ArrayBufferLike | Uint8Array; imageBytes: ArrayBufferLike | Uint8Array }>;
 };
 
-export type KnowledgeSyncImageTransportExchangeOptionsV1 = KnowledgeSyncExchangeAsyncVerificationOptionsV1 & { transport: KnowledgeSyncImageTransportV1 };
+export type KnowledgeSyncImageTransportExchangeOptionsV1 = Omit<KnowledgeSyncExchangeAsyncVerificationOptionsV1, 'now'> & {
+  /** A clock is read once for the request and again when the transport returns. */
+  now: number | (() => number);
+  transport: KnowledgeSyncImageTransportV1;
+};
 
 export type KnowledgeSyncImageTransportExchangeResultV1 = KnowledgeSyncTransportExchangeResultV1 & { image: KnowledgeImageV5; imageBytes: Uint8Array };
 
@@ -224,9 +244,9 @@ export async function exchangeKnowledgeSyncOverTransportV5(
   request: KnowledgeSyncRequestV1,
   options: KnowledgeSyncTransportExchangeOptionsV1,
 ): Promise<KnowledgeSyncTransportExchangeResultV1> {
-  const { replayCache, verificationOptions } = snapshotExchangeOptions(options);
+  const { replayCache, verificationOptions, responseOptions } = snapshotTransportExchangeOptions(options);
   const transport = ownField(options as unknown as Record<string, unknown>, 'transport');
-  const requestFn = isRecord(transport) ? ownField(transport, 'request') : undefined;
+  const requestFn = isRecord(transport) ? adapterMethod(transport, 'request') : undefined;
   if (!isRecord(transport) || typeof requestFn !== 'function') {
     throw new Error('Malformed V5 sync transport.');
   }
@@ -238,7 +258,7 @@ export async function exchangeKnowledgeSyncOverTransportV5(
     await (requestFn as KnowledgeSyncTransportV1['request']).call(transport, requestBytes.slice()),
   );
   const response = decodeKnowledgeSyncResponseV1(responseBytes);
-  await verifyKnowledgeSyncResponseV5Async(boundRequest, response, verificationOptions);
+  await verifyKnowledgeSyncResponseV5Async(boundRequest, response, responseOptions());
   replayCache.acceptVerifiedRequest(boundRequest, verificationOptions.now);
   return { request: boundRequest, response, requestBytes, responseBytes };
 }
@@ -248,9 +268,9 @@ export async function exchangeKnowledgeSyncImageOverTransportV5(
   request: KnowledgeSyncRequestV1,
   options: KnowledgeSyncImageTransportExchangeOptionsV1,
 ): Promise<KnowledgeSyncImageTransportExchangeResultV1> {
-  const { replayCache, verificationOptions } = snapshotExchangeOptions(options);
+  const { replayCache, verificationOptions, responseOptions } = snapshotTransportExchangeOptions(options);
   const transport = ownField(options as unknown as Record<string, unknown>, 'transport');
-  const requestImageFn = isRecord(transport) ? ownField(transport, 'requestImage') : undefined;
+  const requestImageFn = isRecord(transport) ? adapterMethod(transport, 'requestImage') : undefined;
   if (!isRecord(transport) || typeof requestImageFn !== 'function') {
     throw new Error('Malformed V5 sync image transport.');
   }
@@ -266,7 +286,7 @@ export async function exchangeKnowledgeSyncImageOverTransportV5(
   const responseBytes = asTransportBytes(ownField(transfer, 'responseBytes'));
   const imageBytes = asTransportBytes(ownField(transfer, 'imageBytes'));
   const response = decodeKnowledgeSyncResponseV1(responseBytes);
-  await verifyKnowledgeSyncResponseV5Async(boundRequest, response, verificationOptions);
+  await verifyKnowledgeSyncResponseV5Async(boundRequest, response, responseOptions());
   const image = mountKnowledgeImageV5(imageBytes);
   if (image.stateRoot !== response.summary.stateRoot) throw new Error('V5 sync transfer image state root mismatch.');
   verifyKnowledgeSyncSummaryV5(image, response.summary);
@@ -365,6 +385,22 @@ function isBuiltInExotic(value: object): boolean {
 
 function hasOwn(value: object, key: PropertyKey): boolean { return Object.prototype.hasOwnProperty.call(value, key); }
 function ownField(record: Record<string, unknown>, key: string): unknown { return hasOwn(record, key) ? record[key] : undefined; }
+/** Read a method of a host adapter: its own field, or a method of its class. */
+function adapterMethod(adapter: Record<string, unknown>, key: string): unknown {
+  try {
+    let owner: object = adapter;
+    while (!hasOwn(owner, key)) {
+      const next = Object.getPrototypeOf(owner) as object | null;
+      // The last prototype is the Object.prototype of some realm, not a class,
+      // so a polluted one must not supply a method.
+      if (next === null || Object.getPrototypeOf(next) === null) return undefined;
+      owner = next;
+    }
+    return adapter[key];
+  } catch {
+    return undefined;
+  }
+}
 function isRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   return !isBuiltInExotic(value);
@@ -385,7 +421,7 @@ function snapshotExchangeOptions<
   for (const key of ['now', 'resolveKey', 'verifySignature', 'expectedKeyringRoot']) {
     if (hasOwn(optRecord, key)) {
       Object.defineProperty(verificationOptions, key, {
-        value: optRecord[key],
+        value: callOnHost(optRecord[key], options),
         enumerable: true,
         writable: true,
         configurable: true,
@@ -396,6 +432,18 @@ function snapshotExchangeOptions<
     replayCache: cache as KnowledgeSyncReplayCacheV1,
     verificationOptions: verificationOptions as unknown as Omit<T, 'replayCache'>,
   };
+}
+function snapshotTransportExchangeOptions(options: KnowledgeSyncTransportExchangeOptionsV1 | KnowledgeSyncImageTransportExchangeOptionsV1): {
+  replayCache: KnowledgeSyncReplayCacheV1;
+  verificationOptions: KnowledgeSyncMessageAsyncVerificationOptionsV1;
+  responseOptions: () => KnowledgeSyncMessageAsyncVerificationOptionsV1;
+} {
+  const { replayCache, verificationOptions } = snapshotExchangeOptions(options as KnowledgeSyncExchangeAsyncVerificationOptionsV1);
+  const now = verificationOptions.now as number | (() => number);
+  // The peer signs its response after the request leaves, so a response checked
+  // against the time the request was checked at looks like one from the future.
+  const optionsNow = () => ({ ...verificationOptions, now: typeof now === 'function' ? now() : now });
+  return { replayCache, verificationOptions: optionsNow(), responseOptions: optionsNow };
 }
 function copyOwnUint8Array(value: unknown): Uint8Array | undefined {
   if (!value || typeof value !== 'object') return undefined;
@@ -531,7 +579,8 @@ function asTransportBytes(input: unknown): Uint8Array {
   throw new Error('Malformed V5 sync transport bytes.');
 }
 function replayState(maxEntries: number, entries: Map<Digest, number>): KnowledgeSyncReplayStateV1 { const ordered = [...entries].map(([requestId, expiresAt]) => ({ requestId, expiresAt })).sort((left, right) => compareUtf8(left.requestId, right.requestId)); const body = { entries: ordered, maxEntries, version: 1 as const }; return { ...body, cacheRoot: digestDomain('sync-replay-cache', canonicalCbor(body as unknown as CborValue)) }; }
-function validateReplayState(state: KnowledgeSyncReplayStateV1): KnowledgeSyncReplayStateV1 {
+function isObject(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null; }
+function validateReplayState(state: KnowledgeSyncReplayStateV1, isEntry = isRecord): KnowledgeSyncReplayStateV1 {
   if (!isRecord(state)) throw new Error('Malformed V5 sync replay state.');
   const version = ownField(state, 'version');
   const maxEntries = ownField(state, 'maxEntries');
@@ -542,7 +591,7 @@ function validateReplayState(state: KnowledgeSyncReplayStateV1): KnowledgeSyncRe
   for (let i = 0; i < entries.length; i++) {
     if (!hasOwn(entries, i)) throw new Error('Malformed V5 sync replay state entries.');
     const entry = entries[i];
-    if (!isRecord(entry)) throw new Error('Malformed V5 sync replay state entries.');
+    if (!isEntry(entry)) throw new Error('Malformed V5 sync replay state entries.');
     const requestId = ownField(entry, 'requestId');
     const expiresAt = ownField(entry, 'expiresAt');
     if (!isDigest(requestId) || !isNonNegativeSafeInteger(expiresAt) || (i > 0 && compareUtf8(normalizedEntries[i - 1].requestId, requestId) >= 0)) throw new Error('Malformed V5 sync replay state entries.');

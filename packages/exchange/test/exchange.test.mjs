@@ -115,6 +115,52 @@ test('config stays on deny, https, and knowledge images', () => {
   assert.throws(() => loadExchangeConfig(file), /senders/);
 });
 
+test('the README exchange.json, keyring.json, and key script work together', async () => {
+  const readme = readFileSync(
+    new URL('../README.md', import.meta.url),
+    'utf8'
+  ).replace(/\r\n/g, '\n');
+  const section = readme.split('\n## Configuration\n')[1].split('\n## ')[0];
+  const [config, keyring] = [
+    ...section.matchAll(/```json\n([\s\S]+?)```/g),
+  ].map((match) => match[1]);
+  const script = /```js\n([\s\S]+?)```/.exec(section)[1];
+
+  const dir = path.join(fixture.root, 'readme agent-a');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'make-key.mjs'), script);
+  const own = execFileSync(process.execPath, ['make-key.mjs'], {
+    cwd: dir,
+    encoding: 'utf8',
+  }).trim();
+  const peer = JSON.parse(readFileSync(fixture.keyring, 'utf8')).keys.find(
+    (key) => key.principal === 'agent-b'
+  );
+  writeFileSync(path.join(dir, 'exchange.json'), config);
+  writeFileSync(
+    path.join(dir, 'keyring.json'),
+    keyring
+      .replace('<public key of agent-a>', own)
+      .replace('<public key of agent-b>', peer.publicKey)
+  );
+
+  const loaded = loadExchangeConfig(path.join(dir, 'exchange.json'));
+  assert.equal(loaded.storePath, path.join(dir, 'store'));
+  assert.equal(loaded.policy.adopt, 'deny');
+  const identity = await loadExchangeIdentity(loaded);
+  assert.deepEqual(
+    identity.keyring.keys.map((key) => key.principal),
+    ['agent-a', ...Object.keys(loaded.peers)]
+  );
+  // The offers of the CLI have no namespace, so the sample has to accept them.
+  const offer = {
+    sender: 'agent-b',
+    artifactKind: 'knowledge-image',
+    sizeBytes: 1_000,
+  };
+  assert.equal(evaluateReceivePolicy(loaded.policy.receive, offer).ok, true);
+});
+
 test('a directory handoff caches a verified image and refuses a bad copy', async () => {
   const dir = path.join(fixture.root, 'filesystem');
   mkdirSync(dir, { recursive: true });
@@ -745,6 +791,42 @@ test('a truncated download resumes from the partial and a range does not count a
   }
 });
 
+test('an interrupted download is dropped once its offer has expired', async () => {
+  let now = NOW;
+  const started = await boot('expired-partial', {
+    truncateAfter: 48,
+    now: () => now,
+  });
+  try {
+    const offered = await publish(
+      started,
+      imageBytes('e'.repeat(400)),
+      'expired-partial'
+    );
+    await assert.rejects(
+      () => pull(started, offered, { home: 'recipient' }),
+      /interrupted/
+    );
+    const partial = path.join(
+      started.dir,
+      'recipient',
+      'exchange',
+      'partial',
+      `${offered.offerId}.part`
+    );
+    assert.equal(readFileSync(partial).length, 48);
+
+    now = NOW + 300_000;
+    await assert.rejects(
+      () => pull(started, offered, { home: 'recipient', now }),
+      /validity window/
+    );
+    assert.equal(existsSync(partial), false);
+  } finally {
+    await started.close();
+  }
+});
+
 test('concurrent pulls claim one offer and keep every accepted offer', async () => {
   const started = await boot('claim');
   try {
@@ -831,6 +913,102 @@ test('peer response bodies stop at the wire limit while streaming', async () => 
   }
 });
 
+test('a silent peer fails the pull, and a stalled download can be resumed', async () => {
+  const started = await boot('silent-peer');
+  const home = path.join(started.dir, 'recipient');
+  let stall = 'offer';
+  const peer = createServer(
+    { cert: readFileSync(fixture.cert), key: readFileSync(fixture.key) },
+    (request, response) => {
+      if (stall === 'offer') return;
+      const name = request.url.split('/').at(-1);
+      if (request.method === 'POST') {
+        request.resume();
+        response.end('{}');
+      } else if (request.url.startsWith('/v1/offers/')) {
+        response.end(
+          readFileSync(path.join(started.store, 'offers', `${name}.cbor`))
+        );
+      } else {
+        const blob = readFileSync(
+          path.join(started.store, 'blobs', `${name}.knolo`)
+        );
+        response.writeHead(200, { 'content-length': blob.length });
+        response.write(blob.subarray(0, 20));
+      }
+    }
+  );
+  await new Promise((resolve) => peer.listen(0, '127.0.0.1', resolve));
+  try {
+    const offered = await publish(started, imageBytes('silent'), 'silent');
+    const pullFromPeer = () =>
+      settles(
+        pullExchangeOffer(started.recipientConfig, {
+          offerId: offered.offerId,
+          from: `https://127.0.0.1:${peer.address().port}`,
+          now: NOW,
+          homeDir: home,
+          idleTimeoutMs: 1000,
+        })
+      );
+
+    // The peer accepts the connection and never answers.
+    await assert.rejects(pullFromPeer, /peer stopped responding/);
+    assert.equal(existsSync(path.join(home, 'exchange', 'claims')), false);
+
+    // The peer goes quiet in the middle of the image.
+    stall = 'blob';
+    await assert.rejects(pullFromPeer, /transfer interrupted/);
+    const partial = path.join(
+      home,
+      'exchange',
+      'partial',
+      `${offered.offerId}.part`
+    );
+    assert.equal(readFileSync(partial).length, 20);
+
+    const pulled = await pull(started, offered, { home: 'recipient' });
+    assert.deepEqual(
+      readFileSync(pulled.cachePath),
+      Buffer.from(offered.bytes)
+    );
+  } finally {
+    peer.closeAllConnections();
+    await new Promise((resolve) => peer.close(resolve));
+    await started.close();
+  }
+});
+
+test('a slow peer that keeps sending is not cut off', async () => {
+  const server = createServer(
+    { cert: readFileSync(fixture.cert), key: readFileSync(fixture.key) },
+    (_request, response) => {
+      let left = 6;
+      const drip = () => {
+        response.write('x');
+        left -= 1;
+        if (left === 0) response.end();
+        else setTimeout(drip, 200);
+      };
+      drip();
+    }
+  );
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const result = await settles(
+      httpsJson(`https://127.0.0.1:${server.address().port}/v1/offers/drip`, {
+        method: 'GET',
+        caPath: fixture.cert,
+        idleTimeoutMs: 800,
+      })
+    );
+    assert.equal(result.body.length, 6);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('an ipv6 listen host is bracketed in the endpoint url', async () => {
   const dir = path.join(fixture.root, 'ipv6');
   mkdirSync(dir, { recursive: true });
@@ -874,6 +1052,104 @@ test('an ipv6 listen host is bracketed in the endpoint url', async () => {
   }
 });
 
+test('a host storage failure is a server error that names no local path', async () => {
+  const started = await boot('storage-fail');
+  try {
+    const offered = await publish(
+      started,
+      imageBytes('storage-fail'),
+      'storage-fail'
+    );
+    const receipts = path.join(started.senderHome, 'exchange', 'receipts');
+    mkdirSync(path.dirname(receipts), { recursive: true });
+    writeFileSync(receipts, 'not-a-directory');
+    await assert.rejects(
+      () => pull(started, offered, { home: 'recipient' }),
+      /^Error: V5 exchange host storage failed \((EEXIST|ENOTDIR)\)\.$/
+    );
+
+    const decisions = path.join(started.store, 'decisions');
+    const decision = readFileSync(
+      path.join(decisions, readdirSync(decisions)[0])
+    );
+    const refused = await httpsGet(
+      `${started.server.url}/v1/blobs/${offered.described.sha256}`,
+      {
+        ca: readFileSync(fixture.cert),
+        headers: { 'knolo-decision': decision.toString('base64url') },
+      }
+    );
+    const body = JSON.parse(refused.body.toString('utf8'));
+    assert.equal(refused.status, 500);
+    assert.equal(body.code, 'internal');
+    assert.equal(body.error.includes(path.basename(started.senderHome)), false);
+
+    // A malformed request is still the caller's error.
+    const malformed = await httpsGet(
+      `${started.server.url}/v1/blobs/${offered.described.sha256}`,
+      {
+        ca: readFileSync(fixture.cert),
+        headers: { 'knolo-decision': 'AAAA' },
+      }
+    );
+    assert.equal(malformed.status, 400);
+  } finally {
+    await started.close();
+  }
+});
+
+test('a thrown value that cannot be read still gets an answer', async (t) => {
+  const started = await boot('unreadable-error');
+  const { proxy, revoke } = Proxy.revocable(new Error('revoked'), {});
+  revoke();
+  const throwing = (key) =>
+    Object.defineProperty(new Error('raw detail'), key, {
+      get() {
+        throw new TypeError(`raw ${key}`);
+      },
+    });
+  const storage = Object.assign(new Error('EIO: /home/agent-a/secret'), {
+    code: 'EIO',
+    syscall: 'read',
+  });
+  const cases = [
+    ['a revoked Proxy', proxy, 400, 'V5 exchange request failed.'],
+    [
+      'a message getter',
+      throwing('message'),
+      400,
+      'V5 exchange request failed.',
+    ],
+    ['a code getter', throwing('code'), 400, 'raw detail'],
+    ['a syscall getter', throwing('syscall'), 400, 'raw detail'],
+    ['a storage error', storage, 500, 'V5 exchange host storage failed (EIO).'],
+  ];
+  try {
+    for (const [name, thrown, status, error] of cases) {
+      await t.test(name, async () => {
+        const server = await startExchangeServer(started.senderConfig, {
+          homeDir: started.senderHome,
+          now: () => {
+            throw thrown;
+          },
+        });
+        try {
+          const answer = await httpsGet(
+            `${server.url}/v1/offers/sha256-${'0'.repeat(64)}`,
+            { ca: readFileSync(fixture.cert), signal: AbortSignal.timeout(5000) }
+          );
+          assert.equal(answer.status, status);
+          assert.equal(JSON.parse(answer.body.toString('utf8')).error, error);
+        } finally {
+          await server.close();
+        }
+      });
+    }
+  } finally {
+    await started.close();
+  }
+});
+
 test('a sender receipt failure stays on the response and can be retried', async () => {
   const started = await boot('receipt-fail');
   try {
@@ -906,6 +1182,50 @@ test('a sender receipt failure stays on the response and can be retried', async 
     );
   } finally {
     await started.close();
+  }
+});
+
+test('an offer the local server did not accept is not left in the store', async () => {
+  const dir = path.join(fixture.root, 'offer-no-serve');
+  const sender = writeAgent(dir, 'sender', 'agent-a', 'agent-b');
+  const imagePath = path.join(dir, 'image.knolo');
+  writeFileSync(imagePath, imageBytes('offer-no-serve'));
+  const offer = () =>
+    publishExchangeOffer(sender.config, {
+      imagePath,
+      to: 'agent-b',
+      now: NOW,
+    });
+  const serve = () =>
+    startExchangeServer(sender.config, {
+      homeDir: path.join(dir, 'home'),
+      now: () => NOW,
+    });
+
+  // `serve` has never run for this store.
+  const refused = await offer().then(
+    () => undefined,
+    (error) => error
+  );
+  assert.equal(fileCount(path.join(sender.store, 'offers')), 0);
+  assert.equal(fileCount(path.join(sender.store, 'blobs')), 0);
+  assert.match(refused.message, /Start knolo exchange serve first/);
+
+  // A stopped server leaves endpoint.json behind, so the upload is refused.
+  const stopped = await serve();
+  await stopped.close();
+  await assert.rejects(offer, { code: 'ECONNREFUSED' });
+  assert.equal(fileCount(path.join(sender.store, 'offers')), 0);
+
+  // The next server answers only for the offer it accepted.
+  const server = await serve();
+  try {
+    const published = await offer();
+    assert.deepEqual(readdirSync(path.join(sender.store, 'offers')), [
+      `${published.offerId}.cbor`,
+    ]);
+  } finally {
+    await server.close();
   }
 });
 
@@ -1510,7 +1830,7 @@ async function boot(name, options = {}) {
   const senderConfig = loadExchangeConfig(senderFile);
   let server = await startExchangeServer(senderConfig, {
     homeDir: senderHome,
-    now: () => NOW,
+    now: options.now ?? (() => NOW),
     ...(options.truncateAfter === undefined
       ? {}
       : { truncateAfter: options.truncateAfter }),
@@ -1610,6 +1930,19 @@ async function recipientFor(started, options) {
   return loadExchangeConfig(file);
 }
 
+// Rejects instead of hanging the suite when a request never settles.
+async function settles(promise) {
+  let timer;
+  const hung = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('Request never settled.')), 5000);
+  });
+  try {
+    return await Promise.race([promise, hung]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function decisionCount(started) {
   return fileCount(path.join(started.store, 'decisions'));
 }
@@ -1630,7 +1963,7 @@ function filesUnder(dir) {
   return out;
 }
 
-function httpsGet(url, { ca, headers }) {
+function httpsGet(url, { ca, headers, signal }) {
   const target = new URL(url);
   return new Promise((resolve, reject) => {
     const req = httpsRequest(
@@ -1642,6 +1975,7 @@ function httpsGet(url, { ca, headers }) {
         method: 'GET',
         headers,
         ca,
+        signal,
         ...(isIP(target.hostname) ? {} : { servername: target.hostname }),
         agent: false,
       },

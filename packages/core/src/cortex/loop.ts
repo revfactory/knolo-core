@@ -1,3 +1,4 @@
+import { parsePhrases } from '../tokenize.js';
 import {
   automaticSelection,
   citationsFor,
@@ -10,7 +11,7 @@ import {
 import { CortexError } from './errors.js';
 import { evaluateCortexKar } from './kar.js';
 import { normalizeCortexQuestion } from './policy.js';
-import { normalizeCortexQuery, retrieveHits, type RetrievedHit } from './retrieve.js';
+import { cortexRoundQuery, normalizeCortexQuery, retrieveHits, type RetrievedHit } from './retrieve.js';
 import { cortexQuestionDigest, sealCortexTrace } from './roots.js';
 import type { CortexSession } from './session.js';
 import type {
@@ -138,6 +139,27 @@ function assertInputObject(input: unknown, message: string): Record<string, unkn
   return input;
 }
 
+/** createCortexSession is async, so without await a Promise gets here. */
+function assertCortexSession(session: unknown): void {
+  let isSession = false;
+  let isPromise = false;
+  try {
+    const value = session as { mounted?: unknown; policy?: unknown; then?: unknown } | null | undefined;
+    isSession = Boolean(value?.mounted && value.policy);
+    isPromise = !isSession && typeof value?.then === 'function';
+  } catch {
+    // An object that cannot be read is not a session.
+  }
+  if (isSession) return;
+  throw new CortexError(
+    'CORTEX_POLICY_INVALID',
+    isPromise
+      ? 'The Cortex session is a Promise. Use "await createCortexSession(...)" first.'
+      : 'The Cortex session must come from createCortexSession.',
+    'session',
+  );
+}
+
 function ownField(record: Record<string, unknown>, key: string): unknown {
   return hasOwn(record, key) ? record[key] : undefined;
 }
@@ -205,6 +227,7 @@ export async function askCortex(
   session: CortexSession,
   input: { question: string; mode?: CortexMode; createdAt?: string; queryEmbedding?: Float32Array },
 ): Promise<CortexTraceV1> {
+  assertCortexSession(session);
   const record = assertInputObject(input, 'Cortex ask input must be an object.');
   const question = normalizeCortexQuestion(ownField(record, 'question') as string);
   const modeInput = ownField(record, 'mode');
@@ -224,15 +247,18 @@ export async function askCortex(
 
   const subquestions = await planSubquestions(session, question, mode);
   const seen = new Set<string>();
+  const searched = new Set<string>();
   const known = new Set<string>();
   const rounds: CortexRoundV1[] = [];
   const chosen = new Map<string, RetrievedHit>();
   const queue = [...subquestions];
 
   while (queue.length > 0 && rounds.length < session.policy.maxRounds) {
-    const query = queue.shift() ?? '';
+    const query = cortexRoundQuery(session.mounted, queue.shift() ?? '', session.retriever);
     const normalized = normalizeCortexQuery(query);
-    if (!normalized || seen.has(normalized)) continue;
+    const search = searchKey(session, query);
+    if (!normalized || searched.has(search)) continue;
+    searched.add(search);
     seen.add(normalized);
     const roundEmbedding = queryEmbedding ? Float32Array.prototype.slice.call(queryEmbedding) : undefined;
     const retrieved = await retrieveHits(session.mounted, session.policy, query, session.retriever, roundEmbedding);
@@ -256,15 +282,19 @@ export async function askCortex(
     if (known.size === before) continue;
     if (mode === 'find_relevant' || mode === 'coverage_review' || !session.model?.refineQuery) continue;
     if (rounds.length >= session.policy.maxRounds) break;
-    const gaps = retrieved.hits.length === 0 ? [{ subquestion: query, reason: 'no-evidence' }] : [];
-    const refined = await session.model.refineQuery({ question, gaps, previousQueries: [...seen] });
+    // This round has hits, so the gaps come from earlier rounds.
+    const refined = await session.model.refineQuery({
+      question,
+      gaps: gapFromRounds(rounds),
+      previousQueries: rounds.map((round) => round.query),
+    });
     const refinedQuery = isNonExoticRecord(refined) ? ownField(refined, 'query') : undefined;
     if (typeof refinedQuery !== 'string') {
       throw new CortexError('CORTEX_MODEL_UNBOUND', 'refineQuery must return a query.', 'model.refineQuery');
     }
     const next = refinedQuery.trim();
     const nextNormalized = next ? normalizeCortexQuery(next) : '';
-    if (!nextNormalized || seen.has(nextNormalized)) continue;
+    if (!nextNormalized || searched.has(searchKey(session, next))) continue;
     queue.unshift(next);
   }
 
@@ -307,7 +337,7 @@ export async function runCortexRetrievalRound(
     throw new CortexError('CORTEX_POLICY_INVALID', 'Retrieval round must be a positive integer.', 'round');
   }
   const queryEmbedding = validateQueryEmbedding(ownField(record, 'queryEmbedding'), session.policy.allowSemanticRerank);
-  const query = rawQuery.trim();
+  const query = cortexRoundQuery(session.mounted, rawQuery.trim(), session.retriever);
   const retrieved = await retrieveHits(session.mounted, session.policy, query, session.retriever, queryEmbedding);
   const selection = automaticSelection(retrieved.hits, session.policy);
   return {
@@ -320,6 +350,21 @@ export async function runCortexRetrievalRound(
     reason: selection.reason,
     queryReceipt: retrieved.receipt,
   };
+}
+
+/**
+ * Two queries repeat each other only when they run the same search. A V4 pack
+ * folds accents and punctuation but keeps quoted phrases. V5 SEARCH and a host
+ * retriever get the text itself, so `C++` and `C#` are two searches there.
+ */
+function searchKey(session: CortexSession, query: string): string {
+  if (session.mounted?.v5 || session.retriever) {
+    return query.toLowerCase().replace(/\s+/gu, ' ').trim();
+  }
+  const phrases = parsePhrases(query).map((words) =>
+    normalizeCortexQuery(words.join(' '))
+  );
+  return [normalizeCortexQuery(query), ...phrases].join('\n');
 }
 
 async function planSubquestions(session: CortexSession, question: string, mode: CortexMode): Promise<string[]> {

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, webcrypto } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { mkdir, readdir, rm } from 'node:fs/promises';
 import { authorityKeyringRootV1, createKnowledgeImageV5 } from '../../core/dist/index.js';
 
 const cliPath = path.resolve(process.cwd(), 'bin/knolo.mjs');
@@ -84,6 +85,14 @@ test('compose create, verify, attest, and refuse overwrite', async () => {
     const good = run(['verify-attestation', 'signed.json', '--public-key', 'key.json', '--now', '1700000001000'], dir);
     assert.equal(good.status, 0, good.stderr || good.stdout);
     assert.equal(good.stdout.trim(), 'VERIFIED');
+    // The 32-byte seed is the end of the PKCS #8 bytes. Ed25519 signs the same way every time.
+    const seed = Buffer.from(privateKey, 'base64').subarray(-32).toString('base64');
+    for (const [name, key] of [['seed', { seed }], ['raw', { privateKey: seed }]]) {
+      writeFileSync(path.join(dir, `${name}.json`), JSON.stringify({ principal: 'cli', keyId: 'key-1', ...key }));
+      const bySeed = run(['attest', 'create', '--composition', 'composition', '--subject', 'composition', '--statement', 'mount', '--out', `signed-${name}.json`, '--sign-key', `${name}.json`, '--issued-at', '1700000000000', '--expires-at', '1800000000000'], dir);
+      assert.equal(bySeed.status, 0, bySeed.stderr || bySeed.stdout);
+      assert.deepEqual(readFileSync(path.join(dir, `signed-${name}.json`)), readFileSync(signedOut));
+    }
     const expired = run(['verify-attestation', 'signed.json', '--public-key', 'key.json', '--now', '1800000000000'], dir);
     assert.equal(expired.status, 1);
     assert.match(expired.stdout, /ATTESTATION_EXPIRED/);
@@ -203,6 +212,55 @@ test('excerpt bytes, composition roots, and keyring roots fail closed', async ()
   }
 });
 
+test('compose create nests the output of compose create together with its members', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'knolo-compose-nested-'));
+  try {
+    for (const name of ['host', 'leaf']) {
+      const image = createKnowledgeImageV5({
+        actor: `cli-${name}`,
+        sequence: 1,
+        objects: [{ kind: 'chunk', bytes: encoder.encode(`Refund rule from the ${name}.`), meta: { source: `${name}.txt` } }],
+      });
+      writeFileSync(path.join(dir, `${name}.knolo`), image.bytes);
+    }
+    const members = (file, list) => writeFileSync(path.join(dir, file), JSON.stringify({ format: 'composition-members-1', version: 1, members: list }));
+    members('child.json', [
+      { alias: 'leaf', kind: 'v5-image', path: 'leaf.knolo' },
+      { alias: 'rules', kind: 'domain-pack', path: path.resolve(process.cwd(), '../../domains/contracts') },
+    ]);
+    members('parent.json', [{ alias: 'child', kind: 'composition', path: 'child' }]);
+    members('outer.json', [{ alias: 'parent', kind: 'composition', path: 'parent' }]);
+    for (const args of [
+      ['--members', 'child.json', '--out', 'child', '--host', 'host.knolo'],
+      ['--members', 'parent.json', '--out', 'parent'],
+      ['--members', 'outer.json', '--out', 'outer'],
+      ['--members', 'parent.json', '--out', 'by-digest', '--availability', 'digest'],
+    ]) {
+      const created = run(['compose', 'create', ...args], dir);
+      assert.equal(created.status, 0, created.stderr || created.stdout);
+    }
+    for (const args of [['parent'], ['outer'], ['outer', '--require-material'], ['by-digest'], ['parent', '--member', 'child=child'], ['outer/members/parent/members/child']]) {
+      const verified = run(['compose', 'verify', ...args], dir);
+      assert.equal(verified.status, 0, `${args.join(' ')}: ${verified.stderr || verified.stdout}`);
+      assert.equal(verified.stdout.trim(), args[0] === 'by-digest' ? 'VERIFIED digest-bound' : 'VERIFIED');
+    }
+    const query = run(['compose', 'query', '--composition', 'outer', '--eql', 'FROM chunk SEARCH "refund" LIMIT 5'], dir);
+    assert.equal(query.status, 0, query.stderr || query.stdout);
+
+    const leaf = path.join(dir, 'outer/members/parent/members/child/members/leaf.knolo');
+    const bytes = readFileSync(leaf);
+    bytes[bytes.length - 1] ^= 1;
+    writeFileSync(leaf, bytes);
+    const tampered = run(['compose', 'verify', 'outer'], dir);
+    assert.equal(tampered.status, 1);
+    assert.match(tampered.stdout, /COMPOSITION_DIGEST_MISMATCH/);
+    rmSync(leaf);
+    assert.equal(run(['compose', 'verify', 'outer'], dir).status, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('compose verify supports directory --member overrides and checks nested composition bundle digests', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'knolo-compose-override-'));
   try {
@@ -258,6 +316,40 @@ test('compose verify supports directory --member overrides and checks nested com
     assert.match(tamperedNested.stdout, /COMPOSITION_DIGEST_MISMATCH/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('compose cleans up a domain pack under a non-ASCII temp folder', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'knolo-compose-temp-'));
+  try {
+    const domainDir = path.resolve(process.cwd(), '../../domains/contracts');
+    writeFileSync(path.join(dir, 'members.json'), JSON.stringify({
+      format: 'composition-members-1',
+      version: 1,
+      members: [{ alias: 'rules', kind: 'domain-pack', path: domainDir }],
+    }));
+    for (const [index, name] of ['홍길동', 'é'].entries()) {
+      const temp = path.join(dir, name);
+      await mkdir(temp);
+      const env = { ...process.env, TEMP: temp, TMP: temp, TMPDIR: temp };
+      const created = spawnSync(
+        process.execPath,
+        [cliPath, 'compose', 'create', '--members', 'members.json', '--out', `out-${index}`],
+        { cwd: dir, encoding: 'utf8', env }
+      );
+      assert.equal(created.status, 0, created.stderr || created.stdout);
+      assert.deepEqual(await readdir(temp), []);
+      const verified = spawnSync(
+        process.execPath,
+        [cliPath, 'compose', 'verify', `out-${index}`],
+        { cwd: dir, encoding: 'utf8', env }
+      );
+      assert.equal(verified.status, 0, verified.stderr || verified.stdout);
+      assert.deepEqual(await readdir(temp), []);
+    }
+  } finally {
+    // rmSync() has the same path problem, so use the promise version.
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -423,6 +515,62 @@ test('compose and attest reject unknown, cross-subcommand, duplicate, and stray 
       assert.equal(res.status, 1, args.join(' '));
       assert.match(res.stderr, /Unexpected argument/, args.join(' '));
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('compose create reads member paths beside members.json before the current directory', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'knolo-compose-members-dir-'));
+  try {
+    const image = (name) => createKnowledgeImageV5({
+      actor: `cli-${name}`,
+      sequence: 1,
+      objects: [{ kind: 'chunk', bytes: encoder.encode(`${name} sentence for member paths.`), meta: { source: `${name}.txt` } }],
+    });
+    const beside = image('beside');
+    const elsewhere = image('elsewhere');
+    const pack = path.join(dir, 'pack');
+    mkdirSync(pack);
+    const writeMembers = (members) => writeFileSync(
+      path.join(pack, 'members.json'),
+      `${JSON.stringify({ format: 'composition-members-1', version: 1, members }, null, 2)}\n`
+    );
+    const create = (out) => run(['compose', 'create', '--members', 'pack/members.json', '--out', out], dir);
+    const memberRoot = (out) => JSON.parse(readFileSync(path.join(dir, out, 'composition.json'), 'utf8')).members[0].stateRoot;
+
+    writeFileSync(path.join(pack, 'member.knolo'), beside.bytes);
+    writeMembers([{ alias: 'member', kind: 'v5-image', path: 'member.knolo' }]);
+    const created = create('from-parent');
+    assert.equal(created.status, 0, created.stderr || created.stdout);
+    assert.equal(memberRoot('from-parent'), beside.stateRoot);
+    const verified = run(['compose', 'verify', 'from-parent'], dir);
+    assert.equal(verified.stdout.trim(), 'VERIFIED', verified.stderr);
+
+    // The file beside members.json wins over one with the same name in the cwd.
+    writeFileSync(path.join(dir, 'member.knolo'), elsewhere.bytes);
+    assert.equal(create('both').status, 0);
+    assert.equal(memberRoot('both'), beside.stateRoot);
+
+    // A file written against the current directory keeps working.
+    rmSync(path.join(pack, 'member.knolo'));
+    const fallback = create('fallback');
+    assert.equal(fallback.status, 0, fallback.stderr || fallback.stdout);
+    assert.equal(memberRoot('fallback'), elsewhere.stateRoot);
+
+    // An excerpt names its parent image the same way.
+    const excerptMade = run(['compose', 'excerpt', '--image', 'member.knolo', '--object', elsewhere.objects[0].id, '--out', 'pack/excerpt.json'], dir);
+    assert.equal(excerptMade.status, 0, excerptMade.stderr || excerptMade.stdout);
+    writeFileSync(path.join(pack, 'parent.knolo'), elsewhere.bytes);
+    writeMembers([{ alias: 'quote', kind: 'excerpt', path: 'excerpt.json', parent: 'parent.knolo' }]);
+    const quoted = create('excerpt-out');
+    assert.equal(quoted.status, 0, quoted.stderr || quoted.stdout);
+
+    writeMembers([{ alias: 'member', kind: 'v5-image', path: 'missing.knolo' }]);
+    const missing = create('missing-out');
+    assert.equal(missing.status, 1);
+    assert.ok(missing.stderr.includes(path.join('pack', 'missing.knolo')), missing.stderr);
+    assert.equal(existsSync(path.join(dir, 'missing-out')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

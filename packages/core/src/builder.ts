@@ -11,7 +11,7 @@ import { tokenize } from './tokenize.js';
 import { getTextEncoder } from './utils/utf8.js';
 import { encodeScaleF16, quantizeEmbeddingInt8L2Norm } from './semantic.js';
 import type { AgentDefinitionV1, AgentRegistry } from './agent.js';
-import { validateAgentRegistry } from './agent.js';
+import { validateAgentRegistry, validateStoredAgentRegistry } from './agent.js';
 import { buildClaimGraph } from './graph/build_claim_graph.js';
 import { mountPackFromBuffer } from './pack.runtime.js';
 import { serializePackV4 } from './pack.v4.js';
@@ -20,7 +20,7 @@ import {
   resolveAnalyzerProfile,
   type AnalyzerProfile,
 } from './analyzer.js';
-import { PROMISE_THEN } from './utils/promise_then.js';
+import { hasBuiltInSlot } from './utils/builtin_slots.js';
 
 export type BuildInputDoc = {
   id?: string;
@@ -73,8 +73,6 @@ const BRAND_ERROR_IS_ERROR = (
 ).isError;
 const BRAND_STRUCTURED_CLONE =
   typeof structuredClone === 'function' ? structuredClone : undefined;
-const BRAND_WEAK_PROBE = {};
-const BRAND_NOOP = (): void => {};
 
 type NodeUtilTypesSubset = {
   isNativeError?: (v: unknown) => boolean;
@@ -102,47 +100,10 @@ const NODE_UTIL_TYPES: NodeUtilTypesSubset | undefined = (() => {
   return undefined;
 })();
 
-const BRAND_REGEXP_SOURCE = Object.getOwnPropertyDescriptor(
-  RegExp.prototype,
-  'source'
-)?.get;
-const BRAND_AB_LEN = Object.getOwnPropertyDescriptor(
-  ArrayBuffer.prototype,
-  'byteLength'
-)?.get;
-const BRAND_SAB_LEN =
-  typeof SharedArrayBuffer === 'function'
-    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')
-        ?.get
-    : undefined;
 const BRAND_URL_HREF =
   typeof URL === 'function'
     ? Object.getOwnPropertyDescriptor(URL.prototype, 'href')?.get
     : undefined;
-
-const BRAND_SLOT_METHODS: Array<[Function, unknown[]]> = [
-  [Date.prototype.getTime, []],
-  [Map.prototype.has, [undefined]],
-  [Set.prototype.has, [undefined]],
-  [WeakMap.prototype.has, [BRAND_WEAK_PROBE]],
-  [WeakSet.prototype.has, [BRAND_WEAK_PROBE]],
-  [PROMISE_THEN, [BRAND_NOOP, BRAND_NOOP]],
-  [String.prototype.valueOf, []],
-  [Number.prototype.valueOf, []],
-  [Boolean.prototype.valueOf, []],
-  [Symbol.prototype.valueOf, []],
-  ...(typeof BigInt === 'function'
-    ? ([[BigInt.prototype.valueOf, []]] as Array<[Function, unknown[]]>)
-    : []),
-  ...(typeof WeakRef === 'function'
-    ? ([[WeakRef.prototype.deref, []]] as Array<[Function, unknown[]]>)
-    : []),
-  ...(typeof FinalizationRegistry === 'function'
-    ? ([
-        [FinalizationRegistry.prototype.unregister, [BRAND_WEAK_PROBE]],
-      ] as Array<[Function, unknown[]]>)
-    : []),
-];
 
 const BRAND_IS_NATIVE_ERROR: ((v: unknown) => boolean) | undefined =
   BRAND_ERROR_IS_ERROR ??
@@ -199,26 +160,13 @@ function hasExoticOrBuiltinBrand(value: object): boolean {
   if (hasErrorIntrinsicBrand(value)) return true;
   if (NODE_UTIL_TYPES?.isArgumentsObject?.(value)) return true;
   if (NODE_UTIL_TYPES?.isModuleNamespaceObject?.(value)) return true;
-  for (const [fn, args] of BRAND_SLOT_METHODS) {
+  if (hasBuiltInSlot(value)) return true;
+  if (BRAND_URL_HREF) {
     try {
-      BRAND_REFLECT_APPLY(fn, value, args);
+      BRAND_REFLECT_APPLY(BRAND_URL_HREF, value, []);
       return true;
     } catch {
-      // Not this built-in slot
-    }
-  }
-  for (const getter of [
-    BRAND_REGEXP_SOURCE,
-    BRAND_AB_LEN,
-    BRAND_SAB_LEN,
-    BRAND_URL_HREF,
-  ]) {
-    if (!getter) continue;
-    try {
-      BRAND_REFLECT_APPLY(getter, value, []);
-      return true;
-    } catch {
-      // Not this built-in slot
+      // Not a URL
     }
   }
   const rawTag = BRAND_REFLECT_APPLY(BRAND_OBJ_TO_STRING, value, []);
@@ -239,6 +187,22 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   }
 }
 
+/** A class prototype hides these two: they have no tag of their own. */
+function isWeakBuiltIn(value: object): boolean {
+  for (const read of [
+    () => WeakRef.prototype.deref.call(value as never),
+    () => FinalizationRegistry.prototype.unregister.call(value as never, {}),
+  ]) {
+    try {
+      read();
+      return true;
+    } catch {
+      // Not this built-in slot
+    }
+  }
+  return false;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object') return false;
   try {
@@ -246,7 +210,9 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
     Reflect.ownKeys(value);
     if (hasExoticOrBuiltinBrand(value)) return false;
     const proto = BRAND_GET_PROTO(value);
-    return proto === null || proto === Object.prototype || isPlainObject(proto);
+    if (proto === null || proto === Object.prototype) return true;
+    // Entity rows often extend a base class, so follow the whole class chain.
+    return !isWeakBuiltIn(value) && isPlainRecord(proto);
   } catch {
     return false;
   }
@@ -412,6 +378,22 @@ export async function buildPack(
   docs: BuildInputDoc[],
   opts: BuildPackOptions = {}
 ): Promise<Uint8Array> {
+  return buildPackWith(docs, opts, validateAgentRegistry);
+}
+
+/** Internal, for LivePack: the agents come from a pack that exists already. */
+export async function rebuildPack(
+  docs: BuildInputDoc[],
+  opts: BuildPackOptions
+): Promise<Uint8Array> {
+  return buildPackWith(docs, opts, validateStoredAgentRegistry);
+}
+
+async function buildPackWith(
+  docs: BuildInputDoc[],
+  opts: BuildPackOptions,
+  validateAgents: (registry: AgentRegistry) => void
+): Promise<Uint8Array> {
   if (!isPlainRecord(opts)) {
     throw new Error('buildPack options must be an object.');
   }
@@ -472,7 +454,8 @@ export async function buildPack(
   const avgBlockLen = blocks.length ? totalTokens / blocks.length : 1;
 
   const agents = normalizeAgents(
-    ownOption(opts, 'agents') as BuildPackOptions['agents']
+    ownOption(opts, 'agents') as BuildPackOptions['agents'],
+    validateAgents
   );
   const graphEnabled = (graphEnabledOpt as boolean | undefined) ?? true;
   const maxEdgesPerDoc = maxEdgesPerDocOpt as number | undefined;
@@ -605,14 +588,15 @@ export async function buildPack(
 }
 
 function normalizeAgents(
-  input?: BuildPackOptions['agents']
+  input: BuildPackOptions['agents'],
+  validateAgents: (registry: AgentRegistry) => void
 ): AgentRegistry | undefined {
   if (input === undefined) return undefined;
   const rawRegistry = Array.isArray(input)
     ? { version: 1 as const, agents: input }
     : input;
   const snapshot = snapshotAgentValue(rawRegistry, 1) as AgentRegistry;
-  validateAgentRegistry(snapshot);
+  validateAgents(snapshot);
   return snapshot;
 }
 
