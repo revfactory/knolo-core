@@ -40,6 +40,8 @@ export function parseYamlSubset(text: string, limits: CegLimits): YamlParse {
     const indent = leadingSpaces(stripped);
     lines.push({ indent, text: stripped.slice(indent).trimEnd(), number: index + 1 });
   }
+  // One "---" line may open the document. Many YAML tools write it.
+  if (lines[0]?.indent === 0 && lines[0].text === '---') lines.shift();
   if (lines.length === 0) return fail('CEG_PARSE', '', 'CEG source is empty.');
   try {
     const parsed = parseNode(lines, 0, safeLimits, 0);
