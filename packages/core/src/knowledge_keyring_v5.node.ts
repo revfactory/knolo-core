@@ -1,3 +1,4 @@
+import { storeFileError } from './store_file.node.js';
 import {
   closeSync,
   constants as fsConstants,
@@ -54,7 +55,7 @@ export class DurableAuthorityKeyringStoreV5 {
         initial === undefined
       ) {
         releaseLockQuietly(lockPath);
-        throw error;
+        throw storeFileError(error, 'V5 authority keyring', filePath);
       }
       try {
         const verified = snapshotVerifiedKeyring(initial);
