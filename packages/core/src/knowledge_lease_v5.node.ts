@@ -16,6 +16,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import { bindFilePath } from './store_path.node.js';
 import { randomUUID } from 'node:crypto';
 import { removeFileSync } from './durable_write.node.js';
 
@@ -78,6 +79,7 @@ export class DurableKnowledgeWriterLeaseV5 {
     const clock = snapped.now ?? Date.now;
     const now = validateNow(clock());
     const record = createRecord(snapped, now);
+    leasePath = bindFilePath(leasePath);
     mkdirSync(dirname(leasePath), { recursive: true });
 
     const publication = snapped.publication ?? 'auto';
