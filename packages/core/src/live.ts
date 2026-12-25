@@ -1,5 +1,5 @@
 import {
-  buildPack,
+  rebuildPack,
   type BuildInputDoc,
   type BuildPackOptions,
 } from './builder.js';
@@ -245,7 +245,7 @@ export class LivePack {
       this.base.meta.agents,
       this.analyzer
     );
-    return await buildPack(docs, buildOpts);
+    return await rebuildPack(docs, buildOpts);
   }
 
   /** Return the append-only mutation stream since this LivePack was created. */
@@ -661,7 +661,7 @@ async function buildMergedPack(
   analyzer?: BuildPackOptions['analyzer']
 ): Promise<Pack> {
   const docs = collectMergedDocsFromState(baseEntries, overlay, tombstones);
-  const bytes = await buildPack(
+  const bytes = await rebuildPack(
     docs,
     createBuildPackOptions(graph, agents, analyzer)
   );
