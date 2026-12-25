@@ -178,7 +178,10 @@ function normalizePlanOptions(opts: QueryOptions, namespace: Iterable<string>, s
 }
 
 export function validateQueryOptions(opts?: QueryOptions): void {
-  if (!opts) return;
+  if (opts) validateOptions(opts, opts.namespace);
+}
+
+function validateOptions(opts: QueryOptions, namespace: QueryOptions["namespace"]): void {
   if (opts.topK !== undefined && (!Number.isInteger(opts.topK) || opts.topK < 1)) {
     throw new Error("query(...): topK must be a positive integer.");
   }
@@ -188,7 +191,7 @@ export function validateQueryOptions(opts?: QueryOptions): void {
   if (opts.requirePhrases !== undefined && (!Array.isArray(opts.requirePhrases) || opts.requirePhrases.some((p) => typeof p !== "string"))) {
     throw new Error("query(...): requirePhrases must be an array of strings when provided.");
   }
-  validateStringOrStringArrayOption("namespace", opts.namespace);
+  validateStringOrStringArrayOption("namespace", namespace);
   validateStringOrStringArrayOption("source", opts.source);
   if (opts.queryExpansion) {
     const qe = opts.queryExpansion;
@@ -509,17 +512,21 @@ export function applyHardConstraints(
   candidates: Map<number, Candidate>,
   constraints: {
     namespace?: Set<string>;
+    /** Stored names that stay out of scope although `namespace` has their folded form. */
+    excludedNamespaces?: Set<string>;
     source?: Set<string>;
     requiredPhrases?: string[][];
   },
 ): void {
   const namespaceFilter = constraints.namespace ?? new Set<string>();
+  const excludedNamespaces = constraints.excludedNamespaces ?? new Set<string>();
   const sourceFilter = constraints.source ?? new Set<string>();
   const requiredPhrases = constraints.requiredPhrases ?? [];
 
   for (const [bid, data] of [...candidates]) {
     if (namespaceFilter.size > 0) {
-      const namespace = typeof pack.namespaces?.[bid] === "string" ? normalize(pack.namespaces[bid] as string) : "";
+      const name = pack.namespaces?.[bid];
+      const namespace = typeof name === "string" && !excludedNamespaces.has(name) ? normalize(name) : "";
       if (!namespace || !namespaceFilter.has(namespace)) {
         candidates.delete(bid);
         continue;
@@ -580,7 +587,11 @@ const GRAPH_TERM_WEIGHT = 0.35;
 
 export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
   requireMountedPack(pack);
-  validateQueryOptions(opts);
+  // Read and copy the namespace once. A getter could return another one later, so
+  // the check, the filter, and the look-alike check all use this value.
+  const requested = opts.namespace;
+  const namespaces = Array.isArray(requested) ? requested.slice() : requested;
+  validateOptions(opts, namespaces);
   const topK = opts.topK ?? 10;
   const planHash = (opts as QueryOptions & { __planHash?: string }).__planHash;
   const minScore = Number.isFinite(opts.minScore) ? Math.max(0, opts.minScore as number) : 0;
@@ -615,7 +626,8 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
   // Required phrases, canonicalized exactly as the plan records them.
   const requiredPhrases: string[][] = normalizeRequiredPhrases(q, opts);
 
-  const namespaceFilter = normalizeNamespaceFilter(opts.namespace);
+  const namespaceFilter = normalizeNamespaceFilter(namespaces);
+  const excludedNamespaces = findLookalikeNamespaces(pack, namespaces);
   const sourceFilter = normalizeSourceFilter(opts.source);
 
   // --- Term ids for the free (unquoted) tokens in q
@@ -696,6 +708,7 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
 
   applyHardConstraints(pack, candidates, {
     namespace: namespaceFilter,
+    excludedNamespaces,
     source: sourceFilter,
     requiredPhrases,
   });
@@ -735,7 +748,7 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
     if (expansionTerms.length > 0) {
       const supported = new Map<number, Candidate>();
       harvestTermPostings(postings, new Map(expansionTerms.map((tid) => [tid, 1])), supported, dfs, { collectPositions: false });
-      applyHardConstraints(pack, supported, { namespace: namespaceFilter, source: sourceFilter, requiredPhrases });
+      applyHardConstraints(pack, supported, { namespace: namespaceFilter, excludedNamespaces, source: sourceFilter, requiredPhrases });
       const scores = new Map(prelim.map((item) => [item.blockId, item.score]));
       const share = expansionOpts.weight / expansionTerms.length;
       for (const { blockId, score } of rankBM25L(supported, avgLen, docCount, dfs, pack.blockTokenLens)) {
@@ -1177,6 +1190,32 @@ function normalizeNamespaceFilter(input?: string | string[]): Set<string> {
   if (input === undefined) return new Set();
   const values = Array.isArray(input) ? input : [input];
   return new Set(values.map((v) => normalize(v)).filter(Boolean));
+}
+
+/**
+ * normalize() gives different names the same folded form: ビザ (visa) and ピザ
+ * (pizza) differ by a mark that it drops, C# and C+ by punctuation. When the
+ * pack has a requested namespace, return the other names with its folded form.
+ */
+function findLookalikeNamespaces(pack: Pack, requested: string | string[] = []): Set<string> {
+  const lookalikes = new Set<string>();
+  const names = typeof requested === "string" ? [requested] : requested;
+  if (names.length === 0 || !pack.namespaces) return lookalikes;
+  // Case and width do not tell namespaces apart: "Docs" still finds "docs".
+  const key = (name: string) => name.normalize("NFKC").toLowerCase();
+  const wanted = new Set(names.map(key));
+  const folded = new Set<string>();
+  for (const name of new Set(pack.namespaces)) {
+    if (typeof name !== "string") continue;
+    if (wanted.has(key(name))) folded.add(normalize(name));
+    else lookalikes.add(name);
+  }
+  for (const name of lookalikes) {
+    const form = normalize(name);
+    // Names without a letter or digit (🇰🇷, 🇯🇵) all fold to blanks.
+    if (form.trim() && !folded.has(form)) lookalikes.delete(name);
+  }
+  return lookalikes;
 }
 
 function normalizeSourceFilter(input?: string | string[]): Set<string> {
