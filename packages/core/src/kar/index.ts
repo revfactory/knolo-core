@@ -34,6 +34,7 @@ export type {
   Witness,
   WitnessRecord,
 } from '../experimental/kar/index.js';
+export { validateKarPlan, validateKarResult, validateKarSidecar } from '../experimental/kar/index.js';
 export { createKarSession, evaluateKar } from '../experimental/kar/index.js';
 export type { KarImageInput, KarSession } from '../experimental/kar/index.js';
 export { verifyKar } from '../experimental/kar/index.js';
