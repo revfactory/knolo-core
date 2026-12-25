@@ -589,7 +589,10 @@ test('research verify reports digest mode and fails closed', async () => {
     writeFileSync(path.join(dir, 'bad-root.knolo'), bad.bytes);
     const roots = run(['research', 'verify', 'bad-root.knolo', '--json'], dir);
     assert.equal(roots.status, 1);
-    assert.match(roots.stderr, /COMPOSITION_ROOT_MISMATCH/);
+    assert.match(
+      roots.stderr,
+      /COMPOSITION_ROOT_MISMATCH: composition check failed\. compositionRoot does not match the record\./
+    );
     const matched = run(
       ['research', 'verify', 'good.knolo', '--cited', 'cite.knolo', '--json'],
       dir

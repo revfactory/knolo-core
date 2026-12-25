@@ -305,7 +305,7 @@ async function verifyResearch(flags) {
       requireMaterial: flags.requireMaterial,
     });
     if (!verdict.ok) {
-      throw new Error(`${verdict.code}: composition check failed.`);
+      throw new Error(`${verdict.code}: composition check failed. ${verdict.message ?? ''}`.trim());
     }
     compositionRoot = verdict.compositionRoot;
     members = verdict.members.map((status) => {
@@ -483,7 +483,7 @@ function compositionForCite(composition, input) {
   }
   const verdict = composition.verifyCompositionRecord(created.record);
   if (!verdict.ok) {
-    throw new Error(`${verdict.code}: composition check failed.`);
+    throw new Error(`${verdict.code}: composition check failed. ${verdict.message ?? ''}`.trim());
   }
   return {
     compositionRoot: created.compositionRoot,

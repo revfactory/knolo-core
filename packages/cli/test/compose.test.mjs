@@ -87,6 +87,14 @@ test('compose create, verify, attest, and refuse overwrite', async () => {
     const expired = run(['verify-attestation', 'signed.json', '--public-key', 'key.json', '--now', '1800000000000'], dir);
     assert.equal(expired.status, 1);
     assert.match(expired.stdout, /ATTESTATION_EXPIRED/);
+    const withoutNow = run(['verify-attestation', 'signed.json', '--public-key', 'key.json'], dir);
+    assert.equal(withoutNow.stdout, 'ATTESTATION_INVALID\n');
+    assert.match(withoutNow.stderr, /Add --now <ms>/);
+    const odd = { ...JSON.parse(readFileSync(signedOut, 'utf8')), 'x\u001b[2J\u009b': 1 };
+    writeFileSync(path.join(dir, 'odd.json'), JSON.stringify(odd));
+    const escaped = run(['verify-attestation', 'odd.json', '--content-only'], dir);
+    assert.equal(escaped.stdout, 'ATTESTATION_INVALID\n');
+    assert.equal(escaped.stderr, 'attestation has unexpected field x\\u001b[2J\\u009b.\n');
     const { signature: _signature, ...unsignedRecord } = JSON.parse(readFileSync(signedOut, 'utf8'));
     writeFileSync(path.join(dir, 'unsigned.json'), `${JSON.stringify(unsignedRecord, null, 2)}\n`);
     for (const command of [['verify-attestation'], ['attest', 'verify']]) {
@@ -115,6 +123,14 @@ test('compose create, verify, attest, and refuse overwrite', async () => {
     const mismatch = run(['compose', 'verify', 'composition'], dir);
     assert.equal(mismatch.status, 1);
     assert.match(mismatch.stdout, /COMPOSITION_DIGEST_MISMATCH/);
+    bytes[bytes.length - 1] ^= 1;
+    writeFileSync(member, bytes);
+    const bundleFile = path.join(dir, 'composition/bundle.json');
+    const { host: _host, ...withoutHost } = JSON.parse(readFileSync(bundleFile, 'utf8'));
+    writeFileSync(bundleFile, JSON.stringify(withoutHost));
+    const noHost = run(['compose', 'verify', 'composition', '--require-material'], dir);
+    assert.equal(noHost.stdout, 'COMPOSITION_MEMBER_MISSING\n');
+    assert.equal(noHost.stderr, 'Material composition is missing the host image.\n');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -194,7 +210,8 @@ test('excerpt bytes, composition roots, and keyring roots fail closed', async ()
     assert.equal(good.status, 0, good.stderr || good.stdout);
     const revoked = run(['verify-attestation', 'signed.json', '--keyring', 'keyring.json', '--now', String(revokedAt)], dir);
     assert.equal(revoked.status, 1);
-    assert.match(revoked.stdout, /ATTESTATION_KEY_MISMATCH/);
+    assert.equal(revoked.stdout, 'ATTESTATION_KEY_MISMATCH\n');
+    assert.match(revoked.stderr, /outside its validity window/);
     const unsignedOnly = run(['verify-attestation', 'cited.json', '--keyring', 'keyring.json', '--now', '1700000000400'], dir);
     assert.equal(unsignedOnly.status, 1, unsignedOnly.stdout);
     assert.equal(unsignedOnly.stdout.trim(), 'ATTESTATION_UNSIGNED');

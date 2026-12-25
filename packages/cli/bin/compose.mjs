@@ -183,11 +183,7 @@ async function composeCreate(flags) {
     ...(domainPackRoot ? { domainPackRoot } : {}),
     karBinder: api.karCompositionBinder,
   });
-  if (!verdict.ok) {
-    console.log(verdict.code);
-    process.exitCode = 1;
-    return;
-  }
+  if (!verdict.ok) return refuse(verdict.code, verdict.message);
   const files = [];
   const bundleMembers = [];
   if (host.bytes) {
@@ -256,11 +252,7 @@ async function verifyDirectory(flags, directory) {
     ...(domainPackRoot ? { domainPackRoot } : {}),
     karBinder: api.karCompositionBinder,
   });
-  if (!verdict.ok) {
-    console.log(verdict.code);
-    process.exitCode = 1;
-    return;
-  }
+  if (!verdict.ok) return refuse(verdict.code, verdict.message);
   console.log(verdict.availability === 'digest' ? 'VERIFIED digest-bound' : 'VERIFIED');
 }
 
@@ -361,9 +353,7 @@ async function attestVerify(flags) {
       return failClosed(error);
     }
     if (attestation.compositionRoot !== record.compositionRoot) {
-      console.log('ATTESTATION_MISMATCH');
-      process.exitCode = 1;
-      return;
+      return refuse('ATTESTATION_MISMATCH', 'The attestation is for another composition.');
     }
   }
   const verdict = await api.verifyCompositionAttestation(attestation, {
@@ -380,17 +370,17 @@ async function attestVerify(flags) {
     ...(flags.keyring ? { keyring: loadKeyring(flags.keyring) } : {}),
   });
   if (!verdict.ok) {
-    console.log(verdict.code);
-    process.exitCode = 1;
-    return;
+    const needsNow = verdict.path === 'now' && flags.now === undefined;
+    return refuse(
+      verdict.code,
+      needsNow ? 'The attestation is signed. Add --now <ms> to check the signature, or --content-only.' : verdict.message
+    );
   }
   // A key asks for a signature check. The signature is not part of
   // attestationRoot, so an attestation with no envelope would otherwise
   // pass that check with nothing checked.
   if (verdict.signature === 'absent' && !flags['content-only'] && (flags['public-key'] || flags.keyring)) {
-    console.log('ATTESTATION_UNSIGNED');
-    process.exitCode = 1;
-    return;
+    return refuse('ATTESTATION_UNSIGNED', 'The attestation has no signature to check.');
   }
   if (verdict.signature === 'content-only') console.log('VERIFIED content-only');
   else console.log('VERIFIED');
@@ -880,6 +870,13 @@ function writeExclusiveFile(target, data, label = target) {
     }
     throw error;
   }
+}
+
+/** The code on stdout stays one line for scripts. The words go to stderr. */
+function refuse(code, message) {
+  console.log(code);
+  if (message) console.error(message);
+  process.exitCode = 1;
 }
 
 function failClosed(error) {
