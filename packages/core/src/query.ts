@@ -688,7 +688,7 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
       candidates.set(chunk.id, entry);
     }
   }
-  applyHardConstraints(pack, candidates, { namespace: namespaceFilter, source: sourceFilter, requiredPhrases });
+  applyHardConstraints(pack, candidates, { namespace: namespaceFilter, excludedNamespaces, source: sourceFilter, requiredPhrases });
 
   // 2) Phrase-first rescue:
   // If no free-token match passes the hard constraints, but we do have required phrases,
@@ -774,7 +774,7 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
     }
     const supported = new Map<number, Candidate>();
     harvestTermPostings(postings, graphTerms, supported, dfs, { collectPositions: false });
-    applyHardConstraints(pack, supported, { namespace: namespaceFilter, source: sourceFilter, requiredPhrases });
+    applyHardConstraints(pack, supported, { namespace: namespaceFilter, excludedNamespaces, source: sourceFilter, requiredPhrases });
     const scores = new Map(prelim.map((item) => [item.blockId, item.score]));
     for (const { blockId, score } of rankBM25L(supported, avgLen, docCount, dfs, pack.blockTokenLens)) {
       scores.set(blockId, (scores.get(blockId) ?? 0) + GRAPH_TERM_WEIGHT * score);
