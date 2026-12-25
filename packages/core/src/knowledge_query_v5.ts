@@ -13,11 +13,16 @@ import {
   candidateObjectIdsForKnowledgeQueryIndexV1,
   type KnowledgeQueryIndexV1,
 } from './knowledge_query_index_v5.js';
+import { V5_MAX_CBOR_DEPTH } from './cbor.js';
 import { verifyKnowledgeQueryIndexV5 as verifyMountedKnowledgeQueryIndexV5 } from './knowledge_query_index_logic.js';
 import { mountVerifiedImage } from './knowledge_verified_image_v5.js';
 
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 1000;
+const TYPED_ARRAY_TAG = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag
+)?.get;
 
 export type KnowledgeQueryScalarV1 = null | boolean | number | string;
 export type KnowledgeQueryFilterV1 = {
@@ -227,6 +232,7 @@ export function queryKnowledgeImageV5(
   expression: string | KnowledgeQueryPlanV1,
   index?: KnowledgeQueryIndexV1
 ): KnowledgeQueryResultV1 {
+  if (typeof expression !== 'string') expression = copyQueryPlan(expression);
   return queryMountedImage(mountVerifiedImage(input), expression, index);
 }
 
@@ -326,6 +332,48 @@ export function verifyKnowledgeQueryResultV5(
   ) {
     throw new Error('V5 query result root mismatch.');
   }
+}
+
+/**
+ * Read the plan object of a caller once, before it is checked. The query and
+ * its result then use the same values, and the caller can reuse the object.
+ * A plan that throws while it is read, such as a revoked Proxy, is malformed.
+ */
+function copyQueryPlan(plan: KnowledgeQueryPlanV1): KnowledgeQueryPlanV1 {
+  try {
+    return copyPlanValue(plan, 1) as KnowledgeQueryPlanV1;
+  } catch {
+    throw new Error('Malformed V5 query plan.');
+  }
+}
+
+function copyPlanValue(value: unknown, depth: number): unknown {
+  if (!value || typeof value !== 'object') return value;
+  if (TYPED_ARRAY_TAG?.call(value) === 'Uint8Array')
+    return new Uint8Array(value as Uint8Array);
+  if (depth > V5_MAX_CBOR_DEPTH) throw new Error('Too many nested values.');
+  if (Array.isArray(value)) {
+    const items: unknown[] = [];
+    const { length } = value;
+    for (let i = 0; i < length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(value, i))
+        throw new Error('Sparse array.');
+      items.push(copyPlanValue(value[i], depth + 1));
+    }
+    return items;
+  }
+  if (isReparentedBuiltIn(value)) throw new Error('Not a plain object.');
+  // The prototype stays, so canonical CBOR still rejects a class instance.
+  const copy = Object.create(Object.getPrototypeOf(value)) as object;
+  for (const [key, item] of Object.entries(value)) {
+    Object.defineProperty(copy, key, {
+      configurable: true,
+      enumerable: true,
+      value: copyPlanValue(item, depth + 1),
+      writable: true,
+    });
+  }
+  return copy;
 }
 
 type Token = { type: 'word' | 'string' | 'equals'; value: string };
