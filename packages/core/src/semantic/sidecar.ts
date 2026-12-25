@@ -91,6 +91,21 @@ export function createPackFingerprint(
   return `fnv1a-${(hash >>> 0).toString(16).padStart(8, '0')}`;
 }
 
+/**
+ * The fingerprint that core 6.2.7 and earlier wrote: the same fields, without
+ * their lengths. Only for reading: a stored sidecar or patch pack must still
+ * open with its pack. `createPackFingerprint` has checked the pack before.
+ */
+export function createPackFingerprint627(
+  pack: Pick<Pack, 'blocks' | 'docIds' | 'meta'>
+): string {
+  const { meta, docIds, blocks } = pack;
+  let hash = hashFnv1aText(2166136261, String(meta?.version ?? 0));
+  for (const id of docIds ?? []) hash = hashFnv1aText(hash, id ?? '');
+  for (const block of blocks) hash = hashFnv1aText(hash, block);
+  return `fnv1a-${(hash >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 export function serializeSidecar(sidecar: SemanticSidecar): string {
   return `${JSON.stringify(validateSidecarObject(sidecar), null, 2)}\n`;
 }
@@ -308,7 +323,10 @@ export function validateSidecarForPack(input: {
   }
   const sidecar = validateSidecarObject(rawSidecar);
   const expectedFingerprint = createPackFingerprint(pack);
-  if (sidecar.packFingerprint !== expectedFingerprint) {
+  if (
+    sidecar.packFingerprint !== expectedFingerprint &&
+    sidecar.packFingerprint !== createPackFingerprint627(pack)
+  ) {
     throw new Error(
       `Semantic sidecar pack fingerprint mismatch: expected ${expectedFingerprint}, got ${sidecar.packFingerprint}. Regenerate the sidecar for this pack.`
     );
