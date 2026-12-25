@@ -19,6 +19,9 @@ const DEF_RE = /^([\p{L}\p{M}\p{N} _-]{2,80}?)\s+(is|are)\s+(.{2,120})[.?!]/u;
 const MD_LINK_RE = /\[([^\]]{1,200})\]\(([^)\s]{1,200})\)/g;
 const WIKI_RE = /\[\[([^\]]{1,200})\]\]/g;
 const HEADING_RE = /^(#{1,3})\s+(.+)$/gm;
+// A list item starts after its marker. With the marker, "- Rust is fast." gave the
+// subject "- rust" and "* Rust is fast." gave no subject.
+const LIST_MARKER_RE = /^(?:[-*+]|\d{1,9}[.)])\s+/;
 const STOPWORDS = new Set([
   'a',
   'an',
@@ -199,7 +202,7 @@ export function buildClaimGraph(
     }
 
     for (const sentence of splitSentences(text)) {
-      const m = sentence.match(DEF_RE);
+      const m = sentence.replace(LIST_MARKER_RE, '').match(DEF_RE);
       if (!m) continue;
       const subject = normalizeLabel(m[1]);
       if (!subject || isStopwordOnly(subject)) continue;
