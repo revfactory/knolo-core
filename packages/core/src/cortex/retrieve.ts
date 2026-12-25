@@ -2,6 +2,7 @@ import { digest } from '../experimental/kar/canonicalize.js';
 import { isKnowledgeImageV5, mountKnowledgeImageV5, type KnowledgeImageV5, type KnowledgeObjectV1 } from '../knowledge_image_v5.js';
 import { queryKnowledgeImageV5, type KnowledgeQueryPlanV1 } from '../knowledge_query_v5.js';
 import { mountPackFromBuffer, type Pack } from '../pack.runtime.js';
+import { queryEmbeddingProblem, type ReplayOptions } from '../query.js';
 import { packDigest, queryWithReceipt, type QueryReceipt } from '../receipt.js';
 import { normalize } from '../tokenize.js';
 import { sha256Hex } from '../utils/sha256.js';
@@ -95,6 +96,7 @@ export async function retrieveHits(
   query: string,
   retriever: CortexRetriever | undefined,
   queryEmbedding?: Float32Array,
+  replay = false,
 ): Promise<CortexRetrieval> {
   if (!mounted || typeof mounted !== 'object' || Array.isArray(mounted)) {
     throw new CortexError('CORTEX_IMAGE_INVALID', 'Mounted image is invalid.', 'image');
@@ -130,7 +132,7 @@ export async function retrieveHits(
     return retrieveV5(mounted.v5, maxCandidates, query, normalizedQuery, allowPartialMatch);
   }
   if (!mounted.pack) throw new CortexError('CORTEX_IMAGE_INVALID', 'No pack is mounted.', 'image');
-  return retrieveV4(mounted.pack, policy, maxCandidates, query, normalizedQuery, queryEmbedding);
+  return retrieveV4(mounted.pack, policy, maxCandidates, query, normalizedQuery, queryEmbedding, replay);
 }
 
 function mountV4(bytes: Uint8Array): CortexMounted {
@@ -169,6 +171,7 @@ function retrieveV4(
   query: string,
   normalizedQuery: string,
   queryEmbedding?: Float32Array,
+  replay = false,
 ): CortexRetrieval {
   const rawAllowSemantic = Object.prototype.hasOwnProperty.call(policy, 'allowSemanticRerank')
     ? policy.allowSemanticRerank
@@ -180,6 +183,10 @@ function retrieveV4(
   if (allowSemanticRerank && queryEmbedding && !pack.semantic) {
     throw new CortexError('CORTEX_POLICY_INVALID', 'Semantic rerank needs vectors already stored on the pack.', 'queryEmbedding');
   }
+  if (allowSemanticRerank && queryEmbedding && pack.semantic && !replay) {
+    const problem = queryEmbeddingProblem(queryEmbedding, pack.semantic);
+    if (problem) throw new CortexError('CORTEX_POLICY_INVALID', `queryEmbedding ${problem}`, 'queryEmbedding');
+  }
   const semantic = allowSemanticRerank && queryEmbedding
     ? { enabled: true as const, force: true, queryEmbedding, topN: maxCandidates }
     : { enabled: false as const };
@@ -187,7 +194,8 @@ function retrieveV4(
     topK: maxCandidates,
     queryExpansion: { enabled: false },
     semantic,
-  });
+    __replay: replay,
+  } as ReplayOptions);
   const hits = result.hits.slice(0, maxCandidates).map((hit) => hitFromBlock(pack, hit.blockId, hit.score));
   const receiptHit = result.receipt;
   return {
