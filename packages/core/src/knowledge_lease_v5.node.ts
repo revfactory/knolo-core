@@ -11,13 +11,13 @@ import {
   readFileSync,
   readlinkSync,
   renameSync,
-  rmSync,
   symlinkSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { removeFileSync } from './durable_write.node.js';
 
 export type DurableKnowledgeWriterLeaseRecordV1 = {
   version: 1;
@@ -174,7 +174,7 @@ export class DurableKnowledgeWriterLeaseV5 {
         throw new Error('V5 writer lease ownership was lost.');
       }
       unlinkSync(this.leasePath);
-      rmSync(this.recordPath, { force: true });
+      removeFileSync(this.recordPath);
     } finally {
       closeSync(this.recordFd);
       this.released = true;
@@ -242,7 +242,7 @@ export function recoverStaleWriterLeaseV5(
  */
 function removeRecordFile(filePath: string): void {
   if (process.platform !== 'win32') {
-    rmSync(filePath, { force: true });
+    removeFileSync(filePath);
     return;
   }
   const aside = `${filePath}.${randomUUID()}.removed`;
@@ -252,7 +252,7 @@ function removeRecordFile(filePath: string): void {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  rmSync(aside, { force: true });
+  removeFileSync(aside);
 }
 
 function createRecord(
@@ -293,7 +293,7 @@ function createLeaseFile(
     return { recordPath, recordFd };
   } catch (error) {
     closeSync(recordFd);
-    rmSync(recordPath, { force: true });
+    removeFileSync(recordPath);
     throw error;
   }
 }
