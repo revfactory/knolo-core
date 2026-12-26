@@ -10,8 +10,9 @@ import {
 import { CortexError } from './errors.js';
 import { evaluateCortexKar } from './kar.js';
 import { normalizeCortexQuestion } from './policy.js';
-import { normalizeCortexQuery, retrieveHits, type RetrievedHit } from './retrieve.js';
+import { cortexRoundQuery, normalizeCortexQuery, retrieveHits, type RetrievedHit } from './retrieve.js';
 import { cortexQuestionDigest, sealCortexTrace } from './roots.js';
+import { topicOfQuestion } from '../utils/question_topic.js';
 import type { CortexSession } from './session.js';
 import type {
   CortexAnswerV1,
@@ -230,7 +231,7 @@ export async function askCortex(
   const queue = [...subquestions];
 
   while (queue.length > 0 && rounds.length < session.policy.maxRounds) {
-    const query = queue.shift() ?? '';
+    const query = cortexRoundQuery(session.mounted, queue.shift() ?? '', session.retriever);
     const normalized = normalizeCortexQuery(query);
     if (!normalized || seen.has(normalized)) continue;
     seen.add(normalized);
@@ -307,7 +308,7 @@ export async function runCortexRetrievalRound(
     throw new CortexError('CORTEX_POLICY_INVALID', 'Retrieval round must be a positive integer.', 'round');
   }
   const queryEmbedding = validateQueryEmbedding(ownField(record, 'queryEmbedding'), session.policy.allowSemanticRerank);
-  const query = rawQuery.trim();
+  const query = cortexRoundQuery(session.mounted, rawQuery.trim(), session.retriever);
   const retrieved = await retrieveHits(session.mounted, session.policy, query, session.retriever, queryEmbedding);
   const selection = automaticSelection(retrieved.hits, session.policy);
   return {
@@ -323,9 +324,11 @@ export async function runCortexRetrievalRound(
 }
 
 async function planSubquestions(session: CortexSession, question: string, mode: CortexMode): Promise<string[]> {
-  if (mode === 'find_relevant' || !session.model?.planQuestion) return [question];
+  // A host retriever can understand the whole question.
+  const whole = [session.retriever ? question : topicOfQuestion(question)];
+  if (mode === 'find_relevant' || !session.model?.planQuestion) return whole;
   const planned = validateSubquestions(await session.model.planQuestion({ question, mode }), session.policy);
-  return planned.length > 0 ? planned : [question];
+  return planned.length > 0 ? planned : whole;
 }
 
 async function selectRound(
