@@ -1,3 +1,4 @@
+import { refusePendingPack } from '../utils/pending_pack.js';
 import type { Pack } from '../pack.runtime.js';
 import type { SemanticSidecar } from './types.js';
 
@@ -46,6 +47,7 @@ type FingerprintedPack = Pick<Pack, 'blocks' | 'docIds' | 'meta'>;
 /** Checks the fields that a fingerprint covers and reads each of them once. */
 function snapshotFingerprintedFields(pack: FingerprintedPack) {
   if (!isPlainObject(pack)) {
+    refusePendingPack(pack);
     throw new Error('Invalid pack: expected a plain object.');
   }
 
