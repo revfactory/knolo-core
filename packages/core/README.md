@@ -834,7 +834,7 @@ import {
 - `forget()` tombstones a memory
 - `labelMemory()` adds labels without mutating the original cortex
 - `linkMemories()` records deterministic memory relationships
-- `recall()` ranks memories with lexical-first scoring
+- `recall()` ranks memories with lexical-first scoring; for a question, it leaves out words such as `what is the`, and returns nothing when no memory has another word of it
 - `recall()` finds a Chinese, Japanese, Korean, or Thai word by its pairs of neighbouring characters
 - `consolidateMemories()` converts selected memories back into `BuildInputDoc[]`
 - `memoryToClaimOps()` emits deterministic ClaimGraph ops for memory nodes, labels, and links

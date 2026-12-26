@@ -228,6 +228,8 @@ if (hasSemantic(pack)) {
 
 `validateQueryOptions(...)` and `validateSemanticQueryOptions(...)` throw useful errors for invalid option types/ranges (for example `topK`, `queryExpansion.docs`, `topN`, `minLexConfidence`, blend weights, and an embedding that is not a `Float32Array`).
 
+`query()` searches for the topic of a question. It leaves out words that only phrase it, such as `how`, `do`, and `can you tell me about`, as long as the pack has a word of the topic. Quoted words, negations, the last word, and words with a capital letter inside a sentence (`IT`, `May`) always count. The word list is English. With `queryExpansion: { enabled: false }`, every word counts as written.
+
 **What the ranker does**
 
 1. Enforces quoted/required phrases (hard filter)
