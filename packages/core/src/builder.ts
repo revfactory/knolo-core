@@ -7,7 +7,7 @@
 
 import { buildIndex } from './indexer.js';
 import type { Block } from './indexer.js';
-import { tokenize } from './tokenize.js';
+import { textAnalysis } from './text_analysis.js';
 import { getTextEncoder } from './utils/utf8.js';
 import { encodeScaleF16, quantizeEmbeddingInt8L2Norm } from './semantic.js';
 import type { AgentDefinitionV1, AgentRegistry } from './agent.js';
@@ -446,8 +446,13 @@ async function buildPackWith(
     heading: d.heading,
   }));
 
+  const analyzer = resolveAnalyzerProfile(
+    ownOption(opts, 'analyzer') as BuildPackOptions['analyzer']
+  );
+  const { tokenize } = textAnalysis(analyzer.id);
+
   // Build index
-  const { lexicon, postings } = buildIndex(blocks);
+  const { lexicon, postings } = buildIndex(blocks, tokenize);
 
   const blockTokenLens = blocks.map((b) => tokenize(b.text).length);
   const totalTokens = blockTokenLens.reduce((sum, len) => sum + len, 0);
@@ -465,9 +470,6 @@ async function buildPackWith(
       })
     : null;
 
-  const analyzer = resolveAnalyzerProfile(
-    ownOption(opts, 'analyzer') as BuildPackOptions['analyzer']
-  );
   const meta = {
     version: 3,
     analyzer: {

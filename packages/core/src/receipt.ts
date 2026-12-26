@@ -5,7 +5,7 @@ import { queryWithPlan } from './query.js';
 import { createPackFingerprint } from './semantic/sidecar.js';
 import { getTextEncoder } from './utils/utf8.js';
 import { sha256Hex } from './utils/sha256.js';
-import { normalize } from './tokenize.js';
+import { textAnalysisOf } from './text_analysis.js';
 
 export type ReceiptDecision = 'answer' | 'clarify' | 'abstain';
 export type EvidenceSpan = {
@@ -83,7 +83,7 @@ export function queryWithReceipt(
     manifestDigest: pack.meta.manifestDigest,
     engine: 'knolo-core' as const,
     analyzer: result.plan.analyzer,
-    normalizedQuery: normalize(query).replace(/\s+/g, ' ').trim(),
+    normalizedQuery: textAnalysisOf(pack).normalize(query).replace(/\s+/g, ' ').trim(),
     plan: result.plan,
     hits,
     answerability,
@@ -325,8 +325,7 @@ function makeEvidenceSpan(
   query: string
 ): EvidenceSpan {
   const text = pack.blocks[blockId] ?? '';
-  const terms = normalize(query).split(/\s+/).filter(Boolean);
-  const needle = terms[0] ?? '';
+  const needle = textAnalysisOf(pack).queryTerms(query)[0] ?? '';
   // Match case-insensitively on the block itself so offsets index `text`. Lowercasing first
   // shifts offsets when a character changes length (U+0130 becomes two code units) and
   // toLocaleLowerCase() makes the span depend on the host locale.
