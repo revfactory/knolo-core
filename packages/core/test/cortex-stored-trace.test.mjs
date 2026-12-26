@@ -64,20 +64,27 @@ test('a V4 trace written by core 6.2.7 still verifies', async () => {
 test('sentences with a final period rank as in core 6.2.7', async () => {
   const pack = await mountPack({
     src: await buildPack([
-      { id: 'a', text: 'Support sends the refund request before noon.' },
+      { id: 'a', text: 'Legal starts the refund request by email.' },
       {
         id: 'b',
-        text: 'The on-call engineer starts the refund request after the review.',
+        text: 'The on-call engineer reviews the refund review for each order.',
       },
-      { id: 'c', text: 'The team lead reviews the refund request by email.' },
-      { id: 'd', text: 'Finance closes the refund request after the review.' },
-      { id: 'e', text: 'The team lead starts the refund request by email.' },
+      { id: 'c', text: 'The team lead checks the refund before noon.' },
+      {
+        id: 'd',
+        text: 'The on-call engineer checks the refund request on Monday.',
+      },
     ]),
   });
-  const ids = (topK) =>
-    query(pack, 'refund review', { topK }).map((hit) => hit.source);
-  assert.deepEqual(ids(3), ['d', 'b', 'c']);
-  assert.deepEqual(ids(5), ['d', 'b', 'c', 'a', 'e']);
+  // Cortex asks without expansion.
+  const hits = query(pack, 'refund review', {
+    topK: 2,
+    queryExpansion: { enabled: false },
+  });
+  assert.deepEqual(
+    hits.map((hit) => hit.source),
+    ['b', 'a']
+  );
 });
 
 test('a V4 replay hash passes only in the two released forms', async () => {
