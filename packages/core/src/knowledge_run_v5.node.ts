@@ -17,6 +17,7 @@ import {
   canonicalCbor,
   type CborValue,
 } from './knowledge_image_v5.js';
+import { bindFilePath } from './store_path.node.js';
 import {
   checkpointKnowledgeRunV1,
   completeKnowledgeRunV1,
@@ -47,6 +48,7 @@ export class DurableKnowledgeRunStoreV5 {
     initial?: KnowledgeRunV1
   ): DurableKnowledgeRunStoreV5 {
     validateStoreFilePath(filePath, 'V5 durable run store');
+    filePath = bindFilePath(filePath);
     const lockPath = `${filePath}.lock`;
     mkdirSync(dirname(filePath), { recursive: true });
     acquireLock(lockPath, filePath, 'V5 run store');
