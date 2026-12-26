@@ -23,9 +23,10 @@ import {
   type KnowledgeQueryIndexV1,
 } from './knowledge_query_index_v5.js';
 import {
-  appendKnowledgeQueryHistoryV5,
+  appendToOwnedKnowledgeQueryHistoryV5,
   createKnowledgeQueryHistoryV5,
   deserializeKnowledgeQueryHistoryV1,
+  encodeOwnedKnowledgeQueryHistoryV1,
   serializeKnowledgeQueryHistoryV1,
   verifyKnowledgeQueryHistoryV5,
   type KnowledgeQueryHistoryV1,
@@ -115,6 +116,9 @@ export class DurableKnowledgeQueryIndexStoreV5 {
 
 export class DurableKnowledgeQueryHistoryStoreV5 {
   private closed = false;
+  // `current` is verified when the store opens, each later entry when it is
+  // appended, and callers only get verified copies, so an append does not verify
+  // the stored entries before it adds one and again before it writes the file.
   private constructor(
     private readonly filePath: string,
     private current: KnowledgeQueryHistoryV1
@@ -161,7 +165,9 @@ export class DurableKnowledgeQueryHistoryStoreV5 {
 
   snapshot(): KnowledgeQueryHistoryV1 {
     this.assertOpen();
-    return cloneHistory(this.current);
+    return deserializeKnowledgeQueryHistoryV1(
+      encodeOwnedKnowledgeQueryHistoryV1(this.current)
+    );
   }
   get historyRoot(): string {
     this.assertOpen();
@@ -170,10 +176,14 @@ export class DurableKnowledgeQueryHistoryStoreV5 {
 
   append(result: KnowledgeQueryResultV1, at: number): KnowledgeQueryHistoryV1 {
     this.assertOpen();
-    const next = appendKnowledgeQueryHistoryV5(this.current, result, at);
-    this.persist(next);
+    const next = appendToOwnedKnowledgeQueryHistoryV5(this.current, result, at);
+    const bytes = encodeOwnedKnowledgeQueryHistoryV1(next);
+    // Reading the copy to return verifies the whole history before it is written.
+    const copy = deserializeKnowledgeQueryHistoryV1(bytes);
+    this.assertOpen();
+    writeFileDurablySync(this.filePath, bytes);
     this.current = next;
-    return this.snapshot();
+    return copy;
   }
 
   close(): void {
@@ -185,7 +195,7 @@ export class DurableKnowledgeQueryHistoryStoreV5 {
   private persist(history: KnowledgeQueryHistoryV1): void {
     writeFileDurablySync(
       this.filePath,
-      serializeKnowledgeQueryHistoryV1(history)
+      encodeOwnedKnowledgeQueryHistoryV1(history)
     );
   }
   private assertOpen(): void {
