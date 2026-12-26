@@ -6,6 +6,7 @@ import { mountPackFromBuffer, type Pack } from '../pack.runtime.js';
 import { queryEmbeddingProblem, type ReplayOptions } from '../query.js';
 import { packDigest, queryWithReceipt, type QueryReceipt } from '../receipt.js';
 import { normalize } from '../tokenize.js';
+import { bareWord } from '../utils/question_topic.js';
 import { sha256Hex } from '../utils/sha256.js';
 import { getTextDecoder, getTextEncoder } from '../utils/utf8.js';
 import { CortexError } from './errors.js';
@@ -65,10 +66,6 @@ export function normalizeCortexQuery(query: string): string {
   return normalize(query).replace(/\s+/gu, ' ').trim();
 }
 
-/** Punctuation written around a word in a question, not marks inside it such as `node.js`. */
-const LEADING_PUNCTUATION = /^[([{"'\u2018\u201c\u00bf\u00a1]+/u;
-const TRAILING_PUNCTUATION = /[)\]}"'\u2019\u201d?!.,;:\u2026\u3001\u3002\uff01\uff0c\uff1a\uff1b\uff1f]+$/u;
-
 /**
  * The query a retrieval round runs and records. V5 EQL matches every
  * whitespace-separated term as a literal substring, so "refund?" would find
@@ -81,11 +78,7 @@ export function cortexRoundQuery(
   retriever: CortexRetriever | undefined,
 ): string {
   if (retriever || !mounted?.v5 || typeof query !== 'string') return query;
-  return query
-    .split(/\s+/u)
-    .map((term) => term.replace(LEADING_PUNCTUATION, '').replace(TRAILING_PUNCTUATION, ''))
-    .filter(Boolean)
-    .join(' ');
+  return query.split(/\s+/u).map(bareWord).filter(Boolean).join(' ');
 }
 
 export function roundScore(score: number): number {

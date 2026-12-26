@@ -13,6 +13,7 @@ import { evaluateCortexKar } from './kar.js';
 import { normalizeCortexQuestion } from './policy.js';
 import { cortexRoundQuery, normalizeCortexQuery, retrieveHits, type RetrievedHit } from './retrieve.js';
 import { cortexQuestionDigest, sealCortexTrace } from './roots.js';
+import { topicOfQuestion } from '../utils/question_topic.js';
 import type { CortexSession } from './session.js';
 import type {
   CortexAnswerV1,
@@ -368,9 +369,11 @@ function searchKey(session: CortexSession, query: string): string {
 }
 
 async function planSubquestions(session: CortexSession, question: string, mode: CortexMode): Promise<string[]> {
-  if (mode === 'find_relevant' || !session.model?.planQuestion) return [question];
+  // A host retriever can understand the whole question.
+  const whole = [session.retriever ? question : topicOfQuestion(question)];
+  if (mode === 'find_relevant' || !session.model?.planQuestion) return whole;
   const planned = validateSubquestions(await session.model.planQuestion({ question, mode }), session.policy);
-  return planned.length > 0 ? planned : [question];
+  return planned.length > 0 ? planned : whole;
 }
 
 async function selectRound(
