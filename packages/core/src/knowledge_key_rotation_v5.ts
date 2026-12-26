@@ -123,7 +123,7 @@ export function verifyKnowledgeKeyRotationV5(
   if (keyring.keys.some((existing) => existing.principal === record.principal && existing.keyId === record.keyId)) throw new Error('V5 key rotation key ID already exists.');
   const key = copyNonDetachedUint8Array(options.resolveKey(record.issuer, record.algorithm, record.issuerKeyId));
   if (!key || !bytesEqual(key, copyBytes(issuerKey.publicKey))) throw new Error('V5 key rotation signature verification failed.');
-  const verified: unknown = options.verifySignature(record.algorithm, key, keyRotationPayloadV1(record), record.signature);
+  const verified: unknown = options.verifySignature(record.algorithm, key, keyRotationPayloadV1(record), copyBytes(record.signature));
   if (verified !== true) throw signatureError('V5 key rotation signature verification failed.', verified);
 }
 
