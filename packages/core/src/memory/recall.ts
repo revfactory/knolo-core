@@ -3,6 +3,7 @@ import type { CortexV1 } from './cortex.js';
 import type { MemoryEngramV1 } from './engram.js';
 import { matchesMemoryLabels, validateMemoryLabels } from './label.js';
 import { normalizeMemoryLabel } from './label.js';
+import { topicOfQuestion } from '../utils/question_topic.js';
 
 export type RecallOptionsV1 = {
   topK?: number;
@@ -34,6 +35,8 @@ export function recall(
   if (typeof query !== 'string') {
     throw new TypeError('Recall query must be a string.');
   }
+  // "What is my wifi password?" must not match every memory with `is` and `my`.
+  query = topicOfQuestion(query);
   if (!isPlainObject(opts)) {
     throw new TypeError('Recall options must be a plain object.');
   }
