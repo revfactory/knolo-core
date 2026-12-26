@@ -79,3 +79,14 @@ test('the first comparison does not accept what the full checks reject', () => {
     missing
   );
 });
+
+test('a selector that cannot be read finds nothing in a catalog without objects', () => {
+  const catalog = { ...openCatalog(), objects: [] };
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  for (const selector of [proxy, { meta: proxy }]) {
+    const found = resolveEvidenceSelector(selector, catalog, 'evidence.a');
+    assert.equal(found.ok, false);
+    assert.equal(found.diagnostic.code, 'CEG_EVIDENCE_NOT_FOUND');
+  }
+});

@@ -250,7 +250,12 @@ const QUICK_FIELDS = [
 function quickMismatch(
   selector: CegEvidenceSelector
 ): (object: unknown) => boolean {
-  const wanted = quickValue(selector);
+  let wanted: ReturnType<typeof quickValue> = null;
+  try {
+    wanted = quickValue(selector);
+  } catch {
+    // A Proxy that throws. selectorMatches() decides.
+  }
   if (!wanted) return () => false;
   const { field, metaKey, value } = wanted;
   return (object) => {
