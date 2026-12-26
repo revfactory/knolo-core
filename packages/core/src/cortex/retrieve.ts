@@ -2,7 +2,7 @@ import { digest } from '../experimental/kar/canonicalize.js';
 import { isKnowledgeImageV5, mountKnowledgeImageV5, type KnowledgeImageV5, type KnowledgeObjectV1 } from '../knowledge_image_v5.js';
 import { queryKnowledgeImageV5 } from '../knowledge_query_v5.js';
 import { mountPackFromBuffer, type Pack } from '../pack.runtime.js';
-import { packDigest, queryWithReceipt, type QueryReceipt } from '../receipt.js';
+import { packDigest, queryWithFirstWordReceipt, type QueryReceipt } from '../receipt.js';
 import { normalize } from '../tokenize.js';
 import { bareWord } from '../utils/question_topic.js';
 import { sha256Hex } from '../utils/sha256.js';
@@ -170,7 +170,7 @@ function retrieveV4(
   const semantic = allowSemanticRerank && queryEmbedding
     ? { enabled: true as const, force: true, queryEmbedding, topN: maxCandidates }
     : { enabled: false as const };
-  const result = queryWithReceipt(pack, query, {
+  const result = queryWithFirstWordReceipt(pack, query, {
     topK: maxCandidates,
     queryExpansion: { enabled: false },
     semantic,
