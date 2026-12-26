@@ -282,6 +282,8 @@ export async function askCortex(
     });
     // A stalled round stops refinement only. Later planned subquestions still run.
     if (known.size === before) continue;
+    // A refined query runs next, so it must leave one round for each of them.
+    if (queue.length > 0 && rounds.length + queue.length >= session.policy.maxRounds) continue;
     if (mode === 'find_relevant' || mode === 'coverage_review' || !session.model?.refineQuery) continue;
     if (rounds.length >= session.policy.maxRounds) break;
     // This round has hits, so the gaps come from earlier rounds.
