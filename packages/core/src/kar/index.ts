@@ -10,24 +10,33 @@
 
 export { KAR_VERSION, KarError, karStatusCode } from '../experimental/kar/index.js';
 export type {
+  AnchorSpec,
   Bounds,
   CommittedEvidenceGraph,
+  CoveragePair,
   Decision,
   EvidenceBinding,
+  EvidenceChoice,
   Frontier,
   KarEvaluation,
   KarImageIdentity,
+  KarIssue,
   KarResult,
   KarSelectedEvidence,
   KarSidecarV1,
+  PathStep,
   Plan,
+  Profile,
+  Rational,
+  Relation,
   Roots,
   Status,
   Witness,
+  WitnessRecord,
 } from '../experimental/kar/index.js';
 export { validateKarPlan, validateKarResult, validateKarSidecar } from '../experimental/kar/index.js';
 export { createKarSession, evaluateKar } from '../experimental/kar/index.js';
-export type { KarSession } from '../experimental/kar/index.js';
+export type { KarImageInput, KarSession } from '../experimental/kar/index.js';
 export { verifyKar } from '../experimental/kar/index.js';
 export type { KarVerification } from '../experimental/kar/index.js';
 export {
@@ -36,7 +45,7 @@ export {
   renderKarEvaluation,
   renderKarExplanation,
 } from '../experimental/kar/index.js';
-export type { KarExplanation } from '../experimental/kar/index.js';
+export type { KarExplanation, KarExplanationEvidence } from '../experimental/kar/index.js';
 export { inspectKarComplexity } from '../experimental/kar/index.js';
 export type { KarComplexity, KarComplexityRisk } from '../experimental/kar/index.js';
 export {
@@ -45,7 +54,7 @@ export {
   renderKarDossier,
   verifyKarDossier,
 } from '../experimental/kar/index.js';
-export type { KarDossier } from '../experimental/kar/index.js';
+export type { KarDossier, KarDossierFrontier, KarDossierManifest } from '../experimental/kar/index.js';
 export {
   KAR_COVERAGE_FORMAT,
   KAR_COVERAGE_MAX_CASES,
@@ -56,9 +65,11 @@ export {
 } from '../experimental/kar/index.js';
 export type {
   KarCoverageCase,
+  KarCoverageCaseInput,
   KarCoverageDisposition,
   KarCoverageDomainPack,
   KarCoverageManifest,
   KarCoverageReport,
   KarCoverageSlot,
+  KarCoverageSlotState,
 } from '../experimental/kar/index.js';
