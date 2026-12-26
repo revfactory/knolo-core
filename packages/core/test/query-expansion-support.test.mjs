@@ -16,12 +16,12 @@ const sources = (hits) => hits.map((hit) => hit.source);
 
 test('terms that a query adds itself do not outvote the words of the question', async () => {
   const pack = await mount(pages);
-  const plain = query(pack, 'cancel an order', {
+  const plain = query(pack, 'cancel order', {
     queryExpansion: { enabled: false },
   });
   assert.deepEqual(sources(plain), ['cancel', 'window', 'invoice']);
 
-  const hits = query(pack, 'cancel an order');
+  const hits = query(pack, 'cancel order');
   assert.equal(hits[0].source, 'cancel');
   // The added terms still find a page that has no word of the question.
   assert.equal(hits.at(-1).source, 'chat');
@@ -41,15 +41,15 @@ test('the weight and the filters of a query hold for the added terms', async () 
       namespace: page.id === 'chat' ? 'private' : 'public',
     }))
   );
-  const plain = query(pack, 'cancel an order', {
+  const plain = query(pack, 'cancel order', {
     queryExpansion: { enabled: false },
   });
   assert.deepEqual(
-    query(pack, 'cancel an order', { queryExpansion: { weight: 0 } }),
+    query(pack, 'cancel order', { queryExpansion: { weight: 0 } }),
     plain
   );
   assert.deepEqual(
-    sources(query(pack, 'cancel an order', { namespace: 'public' })).sort(),
+    sources(query(pack, 'cancel order', { namespace: 'public' })).sort(),
     ['cancel', 'invoice', 'window']
   );
   assert.deepEqual(sources(query(pack, '"cancel an order" order')), ['cancel']);
