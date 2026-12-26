@@ -72,7 +72,7 @@ test('scores of texts in other scripts do not change', () => {
     'रिफंड तीस दिन में',
   ]);
   for (const [query, lexicalScore] of [
-    ['refunds in 30 days', 3 / 4],
+    ['refunds after 30 days', 3 / 4],
     ['refund', undefined],
     ['возврат', 1],
     ['रिफंड', 1],

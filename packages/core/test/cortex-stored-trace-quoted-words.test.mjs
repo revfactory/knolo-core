@@ -23,8 +23,8 @@ const stored = [
     'sha256-6015fa967d25127c3f7c775285aebb073099910af4edc70464f3bf84b31af7b9',
   ],
   [
-    'the "don\'t refund" rule',
-    'sha256-bb19d2c8162d3f1fbeab5dd76d7f024241f17aeab21fc453476fa29e153bb157',
+    'new "don\'t refund" rule',
+    'sha256-92ad731deabf4a64f89303bdd3fd5f957b9a02e5a5d600045fe5a4c80a824408',
   ],
   [
     '"U.S. office"',
