@@ -1,4 +1,3 @@
-import { topicOfQuestion } from '../utils/question_topic.js';
 import { tokenize, normalize } from '../tokenize.js';
 import { PROMISE_THEN } from '../utils/promise_then.js';
 import type { CortexV1 } from './cortex.js';

@@ -20,7 +20,6 @@ import { decodeScaleF16, quantizeEmbeddingInt8L2Norm } from "./semantic.js";
 import { expandQueryWithGraph } from "./graph/query_expand.js";
 import type { RetrievalEvidence, SemanticSidecar } from "./semantic/types.js";
 import { rerankCandidates } from "./semantic/rerank.js";
-import { topicOfQuestion } from "./utils/question_topic.js";
 import { parseSidecar } from "./semantic/sidecar.js";
 import { chunkFieldedText, matchFieldedTerms, termPositions } from "./fielded_terms.js";
 import { topicOfQuestion } from "./utils/question_topic.js";
@@ -1197,12 +1196,6 @@ function deriveExpansionTerms(
 function topicInPack(pack: Pack, q: string): string {
   const topic = topicOfQuestion(q);
   return textAnalysisOf(pack).queryTerms(topic).some((term) => pack.lexicon.has(term)) ? topic : q;
-}
-
-/** The topic of a question, or the whole question when the pack has no word of the topic. */
-function topicInPack(pack: Pack, q: string): string {
-  const topic = topicOfQuestion(q);
-  return tokenize(topic).some(({ term }) => pack.lexicon.has(term)) ? topic : q;
 }
 
 /** Ordered phrase check using the SAME tokenizer/normalizer path as the index. */
