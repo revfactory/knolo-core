@@ -213,8 +213,14 @@ function produceRun(pack: DomainPackV1, catalog: EvidenceCatalog, limits: Produc
   return { ok: true, run: canonicalRun(run) };
 }
 
+// A rule with headingContext drops matches under other headings after the search.
+// This bounds how many matches it looks at in one evidence object.
+const MAX_SCANNED_MATCHES = 10_000;
+
 function matchRule(rule: DomainRule, evidence: EvidenceObject, limits: ProducerLimits, diagnostics: CegDiagnostic[]): Hit[] {
-  const cap = rule.maxMatches ?? limits.maxMatchesPerRule;
+  const limit = rule.maxMatches ?? limits.maxMatchesPerRule;
+  // matchClause checks the heading itself, before it counts.
+  const cap = rule.headingContext && rule.kind !== 'clause' ? MAX_SCANNED_MATCHES : limit;
   let hits: Hit[] = [];
   if (rule.kind === 'metadata') hits = matchMetadata(rule, evidence);
   else if (rule.kind === 'authority') hits = matchAuthority(rule, evidence);
@@ -225,7 +231,11 @@ function matchRule(rule: DomainRule, evidence: EvidenceObject, limits: ProducerL
   else hits = matchExact(rule, evidence, cap, limits, diagnostics);
   if (!rule.headingContext) return hits;
   const context = rule.headingContext;
-  return hits.filter((hit) => headingCursor(hit.evidence.text)(hit.start).includes(context));
+  const headingAt = headingCursor(evidence.text);
+  const kept = hits.filter((hit) => headingAt(hit.start).includes(context));
+  if (kept.length <= limit || rule.kind === 'authority') return kept;
+  diagnostics.push(diagnostic('error', 'CEG_PRODUCER_RULE_LIMIT', `rules.${rule.id}`, `Rule "${rule.id}" exceeded the match budget.`));
+  return kept.slice(0, limit);
 }
 
 function matchMetadata(rule: DomainRule, evidence: EvidenceObject): Hit[] {
@@ -666,6 +676,8 @@ function findExact(text: string, pattern: string, cap: number, excludePattern?: 
   const phrase = phraseExpression(pattern);
   const exclude = excludePattern ? phraseExpression(excludePattern) : null;
   let excluded = exclude?.exec(text) ?? null;
+  // Matches on one line share the check for excludePattern.
+  let checkedTo = 0;
   let match: RegExpExecArray | null;
   while (spans.length < cap && (match = phrase.exec(text)) !== null) {
     const start = match.index;
@@ -673,12 +685,16 @@ function findExact(text: string, pattern: string, cap: number, excludePattern?: 
     phrase.lastIndex = start + 1;
     if (!isBoundary(text, start, end)) continue;
     if (exclude) {
-      if (lineAt(text, start, end).text.search(exclude) >= 0) {
-        // Every remaining start on this line would be excluded too.
-        const newline = text.indexOf('\n', start);
-        if (newline < 0) break;
-        phrase.lastIndex = newline + 1;
-        continue;
+      if (end > checkedTo) {
+        if (lineAt(text, start, end).text.search(exclude) >= 0) {
+          // Every remaining start on this line would be excluded too.
+          const newline = text.indexOf('\n', start);
+          if (newline < 0) break;
+          phrase.lastIndex = newline + 1;
+          continue;
+        }
+        const lineEnd = text.indexOf('\n', end);
+        checkedTo = lineEnd < 0 ? text.length : lineEnd;
       }
       // The excluded text can go over a line break as well: "must\nnot" is no "must".
       while (excluded && excluded.index + excluded[0].length <= start) excluded = exclude.exec(text);
