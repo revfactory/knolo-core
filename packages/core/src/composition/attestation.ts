@@ -30,7 +30,11 @@ import {
   requireToken,
   rooted,
 } from './codec.js';
-import { CompositionError } from './errors.js';
+import {
+  CompositionError,
+  compositionFailure,
+  type CompositionFailure,
+} from './errors.js';
 import { assertCompositionRoot, type CompositionRecord } from './record.js';
 
 const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
@@ -189,7 +193,7 @@ export type AttestationVerification =
       signature: 'absent' | 'verified' | 'content-only';
       usage: 'not-applicable' | 'not-rerun' | 'rerun';
     }
-  | { ok: false; code: CompositionError['code']; path?: string };
+  | CompositionFailure;
 
 export type SignatureInput = {
   principal: string;
@@ -333,11 +337,11 @@ export async function verifyCompositionAttestation(
   try {
     const parsed = parseAttestation(attestation);
     if (attestationRootOf(parsed) !== parsed.attestationRoot) {
-      return {
-        ok: false,
-        code: 'ATTESTATION_MISMATCH',
-        path: 'attestationRoot',
-      };
+      throw new CompositionError(
+        'ATTESTATION_MISMATCH',
+        'attestationRoot does not match the body.',
+        'attestationRoot'
+      );
     }
     let signature: 'absent' | 'verified' | 'content-only' = 'absent';
     if (parsed.signature && options.checkSignature !== false) {
@@ -354,13 +358,7 @@ export async function verifyCompositionAttestation(
       usage,
     };
   } catch (error) {
-    if (error instanceof CompositionError)
-      return {
-        ok: false,
-        code: error.code,
-        ...(error.path ? { path: error.path } : {}),
-      };
-    return { ok: false, code: 'ATTESTATION_INVALID' };
+    return compositionFailure(error, 'ATTESTATION_INVALID');
   }
 }
 
