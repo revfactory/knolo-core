@@ -95,11 +95,11 @@ A subquestion or refined query that repeats an earlier search is skipped. A V4 p
 | V5 Knowledge Image | EQL `FROM chunk SEARCH "<query>" LIMIT <maxCandidatesPerRound>` | Rank position. The first of n hits scores n. | `v5-result` with `planRoot`, `resultRoot`, and `stateRoot` |
 | Host retriever | The host function | The host score, rounded to 6 decimals. A missing score is 0. | `host-retriever` with `retrieverRoot` |
 
-On a V5 image each word of the query must appear in the chunk as a substring. Cortex drops the punctuation around each word first, so `cancel?` searches for `cancel`, and the round records the query it ran. Marks inside a word, as in `node.js`, stay.
+The first round leaves out the words that only phrase the question: `What is a gift card?` searches for `gift card`. Words in quotation marks, negations, the last word, and words with a capital letter inside a sentence (`IT`, `May`) stay. A host retriever, a planned subquestion, and a refined query are not changed. `rounds[].query` records the query that ran.
+
+On a V5 image each word of the query must appear in the chunk as a substring. Cortex drops the punctuation around each word first, so `cancel?` searches for `cancel`. Marks inside a word, as in `node.js`, stay.
 
 Semantic rerank applies only to a V4 pack that already stores vectors. It needs `allowSemanticRerank: true` and a `queryEmbedding` of the same length as those vectors.
-
-`SEARCH` needs every word in the same chunk, so a whole question such as `How do refunds work?` rarely finds anything in a V5 image. With `allowPartialMatch: true` a V5 round looks for the words of the question as whole words, leaves out words such as `how` and `do`, and takes every chunk that has at least one of the others. It uses the first 64 different words. A part of a word does not count, so `refund` misses a chunk that only has `refunds`, which `SEARCH` finds. Chunks with more of the words come first, then chunks with a word in the first line or the file name. When no chunk has any of them, the round runs the `SEARCH` above. The `planRoot` of the round commits to the query that ran.
 
 A host retriever replaces built-in retrieval:
 
