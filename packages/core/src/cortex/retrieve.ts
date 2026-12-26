@@ -69,15 +69,10 @@ export function normalizeCortexQuery(query: string): string {
 /**
  * The query a retrieval round runs and records. V5 EQL matches every
  * whitespace-separated term as a literal substring, so "refund?" would find
- * only text with that question mark. A V4 pack and a host retriever get the
- * query unchanged.
+ * only text with that question mark. A V4 pack gets the query unchanged.
  */
-export function cortexRoundQuery(
-  mounted: CortexMounted,
-  query: string,
-  retriever: CortexRetriever | undefined,
-): string {
-  if (retriever || !mounted?.v5 || typeof query !== 'string') return query;
+export function cortexRoundQuery(mounted: CortexMounted, query: string): string {
+  if (!mounted?.v5) return query;
   return query.split(/\s+/u).map(bareWord).filter(Boolean).join(' ');
 }
 

@@ -149,8 +149,8 @@ export type KnowledgeFreshnessVerificationV1 = {
 
 /**
  * Extracts claim/file freshness metadata (`review_by`, `owner`, `source`, `claim_id`)
- * from Markdown YAML frontmatter, a Knolo citation header, or a citation header
- * that is followed by the frontmatter of the cited file.
+ * from Markdown YAML frontmatter, a Knolo citation header, or the citation header
+ * and the frontmatter in a chunk of the box that starts at line 1 of a file.
  */
 export function extractFreshnessMetadataFromText(
   text: string
@@ -165,8 +165,12 @@ export function extractFreshnessMetadataFromText(
 
   const header = splitCitationHeader(normalized);
   if (!header) return parseFrontmatterBlock(normalized);
+  // Further down in a file or in a chat, `---` is a rule or an example.
+  const startsFile = header.lines.some((line) =>
+    line.startsWith('locator: lines 1-')
+  );
   return mergeExtracted(
-    parseFrontmatterBlock(header.body),
+    startsFile ? parseFrontmatterBlock(header.body) : {},
     parseCitationHeaderFields(header.lines)
   );
 }

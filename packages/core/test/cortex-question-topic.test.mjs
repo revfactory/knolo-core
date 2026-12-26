@@ -7,7 +7,6 @@ import {
   verifyCortexAnswer,
 } from '../dist/cortex/index.js';
 import { buildPack, createKnowledgeImageV5 } from '../dist/index.js';
-import { topicOfQuestion } from '../dist/utils/question_topic.js';
 
 const pages = {
   gift: 'Gift cards are valid for two years.',
@@ -60,6 +59,25 @@ test('a V5 image answers a question by its topic', async () => {
   assert.equal(query, 'gift card');
 });
 
+test('a V5 answer keeps the chunk that has the whole question', async () => {
+  const chunks = { answer: 'How do refunds work? They take 14 days.' };
+  for (let product = 1; product <= 40; product += 1) {
+    chunks[product] = `Refunds for product ${product} work alike.`;
+  }
+  const image = v5(chunks);
+  for (const policy of [{}, { maxCandidatesPerRound: 3 }]) {
+    const { query, sources } = await find(image, 'How do refunds work?', {
+      policy,
+    });
+    assert.deepEqual(sources, ['answer']);
+    assert.equal(query, 'How do refunds work');
+  }
+  // No chunk has all words of this one.
+  const other = await find(image, 'Where do refunds work?');
+  assert.equal(other.query, 'refunds work');
+  assert.equal(other.sources.length, 12);
+});
+
 test('a V4 pack ranks by the topic of a question', async () => {
   const image = await v4(pages);
   const { query, sources } = await find(
@@ -68,31 +86,6 @@ test('a V4 pack ranks by the topic of a question', async () => {
   );
   assert.deepEqual(sources, ['gift', 'refund']);
   assert.equal(query, 'gift cards?');
-});
-
-test('only words that phrase the question are left out', () => {
-  for (const [question, topic] of [
-    ['What\u2019s the refund window?', 'refund window?'],
-    ['Do I have to pay? If so, when is it due?', 'pay? due?'],
-    ['Why is it not refunded?', 'not refunded?'],
-    // Quoted words, the last word, and words with a capital letter stay.
-    ['Where is "how to pay" explained?', '"how to pay" explained?'],
-    ['What is a will?', 'will?'],
-    ['Who is in IT?', 'IT?'],
-    ['IT support hours', 'IT support hours'],
-    ['Is the office open in May or June?', 'office open May June?'],
-  ]) {
-    assert.equal(topicOfQuestion(question), topic);
-  }
-  for (const question of [
-    'refund   policy',
-    'What',
-    'the',
-    '???',
-    '\ud658\ubd88\uc740 \uc5b8\uc81c \ub418\ub098\uc694?',
-  ]) {
-    assert.equal(topicOfQuestion(question), question);
-  }
 });
 
 test('V5 rounds do not search for the punctuation of a question', async () => {
@@ -133,19 +126,41 @@ test('a host retriever and a model get the whole question', async () => {
   await find(v5(pages), question, { retriever });
   assert.deepEqual(queries, [question]);
 
-  // A planned subquestion runs as the model wrote it.
   const asked = [];
-  const model = {
-    planQuestion: (input) => {
-      asked.push(input.question);
-      return { subquestions: ['how gift cards', 'gift card'] };
-    },
+  const planQuestion = (input) => {
+    asked.push(input.question);
+    return { subquestions: [question] };
   };
-  const session = await createCortexSession({ image: v5(pages), model });
-  const trace = await askCortex(session, { question });
+  const session = await createCortexSession({
+    image: v5(pages),
+    model: { planQuestion },
+  });
+  await askCortex(session, { question });
   assert.deepEqual(asked, [question]);
-  assert.deepEqual(
-    trace.rounds.map((round) => round.query),
-    ['how gift cards', 'gift card']
-  );
+});
+
+test('the questions that a model plans are searched by their topic', async () => {
+  const model = {
+    planQuestion: () => ({
+      subquestions: ['When are the gift cards valid?', 'Where is the chat?'],
+    }),
+    refineQuery: () => ({ query: 'What are refunds?' }),
+  };
+  for (const image of [v5(pages), await v4(pages)]) {
+    const session = await createCortexSession({ image, model });
+    const trace = await askCortex(session, { question: 'Tell me about both.' });
+    const sourceOf = new Map(
+      trace.selectedEvidence.map(({ id, source }) => [id, source])
+    );
+    assert.deepEqual(
+      trace.rounds.map((round) => sourceOf.get(round.selectedIds[0])),
+      ['gift', 'refund', 'chat']
+    );
+    const verified = await verifyCortexAnswer({
+      image,
+      question: trace.question,
+      result: trace,
+    });
+    assert.equal(verified.ok, true, verified.message);
+  }
 });

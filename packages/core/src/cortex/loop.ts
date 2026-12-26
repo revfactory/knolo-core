@@ -255,7 +255,7 @@ export async function askCortex(
   const queue = [...subquestions];
 
   while (queue.length > 0 && rounds.length < session.policy.maxRounds) {
-    const query = cortexRoundQuery(session.mounted, queue.shift() ?? '', session.retriever);
+    const query = await roundQueryOf(session, queue.shift() ?? '');
     const normalized = normalizeCortexQuery(query);
     const search = searchKey(session, query);
     if (!normalized || searched.has(search)) continue;
@@ -338,7 +338,7 @@ export async function runCortexRetrievalRound(
     throw new CortexError('CORTEX_POLICY_INVALID', 'Retrieval round must be a positive integer.', 'round');
   }
   const queryEmbedding = validateQueryEmbedding(ownField(record, 'queryEmbedding'), session.policy.allowSemanticRerank);
-  const query = cortexRoundQuery(session.mounted, rawQuery.trim(), session.retriever);
+  const query = session.retriever ? rawQuery.trim() : cortexRoundQuery(session.mounted, rawQuery.trim());
   const retrieved = await retrieveHits(session.mounted, session.policy, query, session.retriever, queryEmbedding);
   const selection = automaticSelection(retrieved.hits, session.policy);
   return {
@@ -369,11 +369,26 @@ function searchKey(session: CortexSession, query: string): string {
 }
 
 async function planSubquestions(session: CortexSession, question: string, mode: CortexMode): Promise<string[]> {
-  // A host retriever can understand the whole question.
-  const whole = [session.retriever ? question : topicOfQuestion(question)];
-  if (mode === 'find_relevant' || !session.model?.planQuestion) return whole;
+  if (mode === 'find_relevant' || !session.model?.planQuestion) return [question];
   const planned = validateSubquestions(await session.model.planQuestion({ question, mode }), session.policy);
-  return planned.length > 0 ? planned : whole;
+  return planned.length > 0 ? planned : [question];
+}
+
+/** The query that a round runs for a question of the user or of the model. */
+async function roundQueryOf(session: CortexSession, question: string): Promise<string> {
+  // A host retriever can understand the whole question.
+  if (session.retriever) return question;
+  const whole = cortexRoundQuery(session.mounted, question);
+  const topic = cortexRoundQuery(session.mounted, topicOfQuestion(question));
+  if (!session.mounted.v5 || topic === whole) return topic;
+  // V5 hits have no order of relevance. When the topic finds more chunks than an
+  // answer can hold, prefer the chunks that have the whole question.
+  const { maxCandidatesPerRound, maxEvidenceInAnswer } = session.policy;
+  const found = async (query: string) =>
+    (await retrieveHits(session.mounted, session.policy, query, undefined)).hits.length;
+  const byTopic = await found(topic);
+  const keepsAll = byTopic < maxCandidatesPerRound && byTopic <= maxEvidenceInAnswer;
+  return keepsAll || (await found(whole)) === 0 ? topic : whole;
 }
 
 async function selectRound(

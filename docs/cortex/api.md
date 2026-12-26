@@ -95,7 +95,7 @@ A subquestion or refined query that repeats an earlier search is skipped. A V4 p
 | V5 Knowledge Image | EQL `FROM chunk SEARCH "<query>" LIMIT <maxCandidatesPerRound>` | Rank position. The first of n hits scores n. | `v5-result` with `planRoot`, `resultRoot`, and `stateRoot` |
 | Host retriever | The host function | The host score, rounded to 6 decimals. A missing score is 0. | `host-retriever` with `retrieverRoot` |
 
-The first round leaves out the words that only phrase the question: `What is a gift card?` searches for `gift card`. Words in quotation marks, negations, the last word, and words with a capital letter inside a sentence (`IT`, `May`) stay. A host retriever, a planned subquestion, and a refined query are not changed. `rounds[].query` records the query that ran.
+A round leaves out the words that only phrase a question: `What is a gift card?` searches for `gift card`. This also holds for a subquestion that the model plans and for a refined query. Text that is not in the form of an English question, such as `A record`, is searched as written. In a question, words in quotation marks, negations, the last word, and words with a capital letter inside a sentence (`IT`, `May`) stay. On a V5 image the round searches the whole question when the topic finds more chunks than an answer can hold and a chunk has the whole question. A host retriever gets the whole question, and `runCortexRetrievalRound` keeps every word of its query. `rounds[].query` records the query that ran.
 
 On a V5 image each word of the query must appear in the chunk as a substring. Cortex drops the punctuation around each word first, so `cancel?` searches for `cancel`. Marks inside a word, as in `node.js`, stay.
 

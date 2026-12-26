@@ -66,6 +66,21 @@ test('they are still refused for another pack', async () => {
   );
 });
 
+test('the pack is read and checked once for both fingerprints', async () => {
+  const { meta, docIds, blocks } = await mount(docs);
+  let reads = 0;
+  const pack = {
+    meta,
+    docIds,
+    get blocks() {
+      reads += 1;
+      return reads === 1 ? ['another text'] : blocks;
+    },
+  };
+  assert.throws(() => validate(pack), /pack fingerprint mismatch/);
+  assert.equal(reads, 1);
+});
+
 test('new files get the fingerprint with lengths', async () => {
   const pack = await mount(docs);
   assert.notEqual(createPackFingerprint(pack), fingerprint627);

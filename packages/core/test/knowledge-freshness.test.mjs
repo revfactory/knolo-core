@@ -90,18 +90,28 @@ test('an expired review_by is found in the chunk that the box makes from a file 
     ['expired']
   );
 
-  // The header still counts when the frontmatter does not have the field, and
-  // a rule in the text is not frontmatter.
-  const rule =
-    'source: a.md\nowner: ops\n\n---\nreview_by: 2025-01-31\n\nThe end.';
+  // The header still counts when the frontmatter does not have the field.
   assert.deepEqual(
-    extractFreshnessMetadataFromText('source: a.md\n\n---\nowner: ops\n---\n'),
+    extractFreshnessMetadataFromText(
+      'source: a.md\nlocator: lines 1-3\n\n---\nowner: ops\n---\n'
+    ),
     { owner: 'ops', source: 'a.md' }
   );
-  assert.deepEqual(extractFreshnessMetadataFromText(rule), {
-    owner: 'ops',
-    source: 'a.md',
-  });
+  // A rule at the start is not frontmatter, and neither is an example further
+  // down in the file or in a chat.
+  const example = '---\nowner: you\nreview_by: 2025-01-31\n---\n\nThe end.';
+  for (const [locator, body] of [
+    ['lines 1-4', '---\nreview_by: 2025-01-31\n\nThe end.'],
+    ['lines 81-86', example],
+    ['turn 4', example],
+  ]) {
+    assert.deepEqual(
+      extractFreshnessMetadataFromText(
+        `source: a.md\nlocator: ${locator}\n\n${body}`
+      ),
+      { source: 'a.md' }
+    );
+  }
 });
 
 test('checkKnowledgeFreshnessEntriesV1 flags expired, expiring-soon, missing owner, missing source, and invalid dates deterministically', () => {

@@ -606,7 +606,7 @@ export function query(pack: Pack, q: string, opts: QueryOptions = {}): Hit[] {
   };
   // Search for the topic of a question, not for `how` and `do`. Without expansion
   // every word counts as written, because Cortex replays stored traces like that.
-  if (expansionOpts.enabled) q = topicInPack(pack, q);
+  if (expansionOpts.enabled && typeof q === "string") q = topicInPack(pack, q);
   const semanticOpts = {
     enabled: opts.semantic?.enabled ?? false,
     mode: opts.semantic?.mode ?? "rerank",

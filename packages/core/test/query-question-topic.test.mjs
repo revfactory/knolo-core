@@ -56,3 +56,9 @@ test('quoted words of a question are still required', () => {
   assert.equal(hits[0].source, 'gift');
   verifyReceipt(receipt, pack);
 });
+
+test('a query that is not a string is refused as before', () => {
+  for (const value of [undefined, null, 7, {}]) {
+    assert.throws(() => query(pack, value), /input must be a string/);
+  }
+});
