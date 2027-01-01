@@ -165,7 +165,14 @@ try {
         receiver
       );
       const saved = json(file('receipts', `${slug}.${action}.json`));
-      assert.deepEqual(report, saved, `${slug} receipt ${action}`);
+      // A newer CLI may add fields to a report. Every saved field must match.
+      for (const [field, value] of Object.entries(saved)) {
+        assert.deepEqual(
+          report[field],
+          value,
+          `${slug} receipt ${action}: ${field}`
+        );
+      }
     }
   }
   console.log('PASS knolo receipt verify and cite on 7 saved receipts');
