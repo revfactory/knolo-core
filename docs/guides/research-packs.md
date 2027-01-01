@@ -105,7 +105,7 @@ A pack from `@knolo/cli@6.2.13` or older commits a policy that denies every
 search. Package its sources again to mount it.
 
 ```bash
-npx -y @knolo/mcp@0.2.6 --config /absolute/knolo-mcp.json
+npx -y @knolo/mcp@0.2.7 --config /absolute/knolo-mcp.json
 ```
 
 `knolo_search` keeps each remaining term as a whole word. This command does

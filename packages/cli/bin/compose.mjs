@@ -644,7 +644,9 @@ function loadOverrideMember(api, member, file) {
 
 const BUNDLE_SHA256_PATTERN = /^sha256-[0-9a-f]{64}$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
-const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/;
+const WINDOWS_FORBIDDEN_CHAR_PATTERN = /[<>:"|?*]/;
+const WINDOWS_RESERVED_NAME_PATTERN =
+  /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\s*\.|$)/i;
 
 function requireBundleFiles(bundle) {
   if (!bundle || typeof bundle !== 'object' || !Array.isArray(bundle.files)) {
@@ -856,7 +858,10 @@ export function safeJoin(root, relative, options = {}) {
         part.length === 0 ||
         part === '.' ||
         part === '..' ||
-        WINDOWS_DRIVE_PREFIX_PATTERN.test(part)
+        part.endsWith('.') ||
+        part.endsWith(' ') ||
+        WINDOWS_FORBIDDEN_CHAR_PATTERN.test(part) ||
+        WINDOWS_RESERVED_NAME_PATTERN.test(part)
     )
   ) {
     throw new Error(`Unsafe path ${relative}`);

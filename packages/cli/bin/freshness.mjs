@@ -61,6 +61,7 @@ async function runFreshnessCheck(args, { core, cwd, print, now }) {
     failOnExpiring: Boolean(flags.failOnExpiring),
   };
 
+  const outPath = flags.out ? path.resolve(cwd, flags.out) : undefined;
   let receipt;
   if (positional.length === 1) {
     const targetPath = path.resolve(cwd, positional[0]);
@@ -72,6 +73,11 @@ async function runFreshnessCheck(args, { core, cwd, print, now }) {
       throw new Error(`Refusing to follow symbolic link: ${positional[0]}`);
     }
     if (stats.isFile()) {
+      if (outPath === targetPath) {
+        throw new Error(
+          `Refusing to overwrite the input file with --out: ${positional[0]}`
+        );
+      }
       const bytes = Uint8Array.from(readFileSync(targetPath));
       if (core.isKnowledgeImageV5?.(bytes)) {
         receipt = core.checkKnowledgeImageFreshnessV5(bytes, options);
@@ -84,19 +90,24 @@ async function runFreshnessCheck(args, { core, cwd, print, now }) {
       }
     } else if (stats.isDirectory()) {
       const files = await walkSourceDir(targetPath);
-      const entries = collectEntriesFromFiles(files, targetPath);
+      const entries = collectEntriesFromFiles(
+        excludeOutputReceipt(files, outPath, core),
+        targetPath
+      );
       receipt = core.checkKnowledgeFreshnessEntriesV1(entries, options);
     } else {
       throw new Error(`Target must be a file or directory: ${positional[0]}`);
     }
   } else {
     const files = await collectConfigSources(cwd);
-    const entries = collectEntriesFromFiles(files, cwd);
+    const entries = collectEntriesFromFiles(
+      excludeOutputReceipt(files, outPath, core),
+      cwd
+    );
     receipt = core.checkKnowledgeFreshnessEntriesV1(entries, options);
   }
 
-  if (flags.out) {
-    const outPath = path.resolve(cwd, flags.out);
+  if (outPath) {
     mkdirSync(path.dirname(outPath), { recursive: true });
     writeFileSync(outPath, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
   }
@@ -160,6 +171,22 @@ async function runFreshnessVerify(args, { core, cwd, print }) {
     );
   }
   return { exitCode: 0, verification };
+}
+
+function excludeOutputReceipt(files, outPath, core) {
+  if (!outPath) return files;
+  return files.filter((filePath) => {
+    if (path.resolve(filePath) !== outPath) return true;
+    try {
+      const prior = JSON.parse(readFileSync(outPath, 'utf8'));
+      core.verifyKnowledgeFreshnessReceiptV1(prior);
+      return false;
+    } catch {
+      throw new Error(
+        `Refusing to overwrite source file at --out because it is not a valid freshness receipt: ${outPath}`
+      );
+    }
+  });
 }
 
 async function collectConfigSources(cwd) {
@@ -401,12 +428,12 @@ function parseCheckArgs(args) {
       if (flags.asOf !== undefined) {
         throw new Error('Duplicate flag for freshness: --as-of');
       }
-      flags.asOf = readFlagValue(args, ++i, '--as-of');
+      flags.asOf = readFlagValue(args, ++i, '--as-of').trim();
     } else if (arg === '--expiring-within') {
       if (flags.expiringWithinDays !== undefined) {
         throw new Error('Duplicate flag for freshness: --expiring-within');
       }
-      const raw = readFlagValue(args, ++i, '--expiring-within');
+      const raw = readFlagValue(args, ++i, '--expiring-within').trim();
       if (!/^\d+$/.test(raw)) {
         throw new Error('--expiring-within must be a non-negative integer.');
       }
@@ -457,7 +484,8 @@ function readFlagValue(args, index, flag) {
   if (value === undefined || !value.trim() || value.startsWith('--')) {
     throw new Error(`Missing value for ${flag}`);
   }
-  return value.trim();
+  // Preserve path arguments exactly; only date/day callers trim their values.
+  return value;
 }
 
 function formatUtcDate(date) {

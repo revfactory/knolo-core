@@ -143,6 +143,103 @@ test('pre-pack folder audit catches expired discount and missing refund owner, t
   assert.equal(verified.replayedImage, false);
 });
 
+test('repeated folder audits exclude only their valid output receipt and refuse to replace a source', (t) => {
+  const cwd = withTempDir(t, 'knolo-freshness-output-folder-');
+  const docsDir = path.join(cwd, 'docs');
+  mkdirSync(docsDir, { recursive: true });
+  writeFileSync(
+    path.join(docsDir, 'source.json'),
+    JSON.stringify({
+      owner: 'docs',
+      source: 'catalog',
+      review_by: '2027-03-01',
+    }) + '\n'
+  );
+
+  const args = [
+    'freshness',
+    './docs',
+    '--out',
+    './docs/result.json',
+    '--as-of',
+    '2026-12-27',
+    '--json',
+  ];
+  const first = runCli(args, cwd);
+  assert.equal(first.status, 0, first.stderr);
+  const firstReceipt = JSON.parse(first.stdout);
+  assert.equal(firstReceipt.summary.checked, 1);
+  const second = runCli(args, cwd);
+  assert.equal(second.status, 0, second.stderr);
+  const secondReceipt = JSON.parse(second.stdout);
+  assert.equal(secondReceipt.summary.checked, 1);
+  assert.equal(secondReceipt.receiptDigest, firstReceipt.receiptDigest);
+
+  const outPath = path.join(docsDir, 'result.json');
+  writeFileSync(outPath, '{"not":"a receipt"}\n');
+  const before = readFileSync(outPath, 'utf8');
+  const invalid = runCli(args, cwd);
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /not a valid freshness receipt/);
+  assert.equal(readFileSync(outPath, 'utf8'), before);
+});
+
+test('configured source scans exclude a valid in-folder receipt on repeat and do not overwrite a configured source', (t) => {
+  const cwd = withTempDir(t, 'knolo-freshness-output-config-');
+  const docsDir = path.join(cwd, 'docs');
+  mkdirSync(docsDir, { recursive: true });
+  writeFileSync(
+    path.join(cwd, 'knolo.config.json'),
+    JSON.stringify({
+      version: 1,
+      sources: [{ name: 'docs', path: './docs' }],
+    })
+  );
+  writeFileSync(
+    path.join(docsDir, 'source.json'),
+    JSON.stringify({
+      owner: 'docs',
+      source: 'catalog',
+      review_by: '2027-03-01',
+    }) + '\n'
+  );
+  const args = [
+    'freshness',
+    '--out',
+    './docs/result.json',
+    '--as-of',
+    '2026-12-27',
+    '--json',
+  ];
+  const first = runCli(args, cwd);
+  assert.equal(first.status, 0, first.stderr);
+  const firstReceipt = JSON.parse(first.stdout);
+  const second = runCli(args, cwd);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(
+    JSON.parse(second.stdout).receiptDigest,
+    firstReceipt.receiptDigest
+  );
+  assert.equal(JSON.parse(second.stdout).summary.checked, 1);
+
+  const sourcePath = path.join(docsDir, 'source.json');
+  const before = readFileSync(sourcePath, 'utf8');
+  const overwrite = runCli(
+    [
+      'freshness',
+      '--out',
+      './docs/source.json',
+      '--as-of',
+      '2026-12-27',
+      '--json',
+    ],
+    cwd
+  );
+  assert.equal(overwrite.status, 1);
+  assert.match(overwrite.stderr, /not a valid freshness receipt/);
+  assert.equal(readFileSync(sourcePath, 'utf8'), before);
+});
+
 test('pre-pack JSON claim list and knolo.config.json default source discovery work end to end', (t) => {
   const cwd = withTempDir(t, 'knolo-freshness-claims-');
   const kbDir = path.join(cwd, 'kb');
@@ -320,4 +417,75 @@ test('pre-pack JSON parent/child merge lets child reviewBy override parent revie
   assert.equal(byId['inherit-parent'].source, 'catalog/base.csv');
 
   assert.equal(byId['intra-conflict'].status, 'invalid-review-by');
+});
+
+test('freshness writes --out to the exact path without trimming a leading space', (t) => {
+  const cwd = withTempDir(t, 'knolo-freshness-path-');
+  const input = {
+    review_by: '2027-03-01',
+    owner: 'support',
+    source: 'handbook',
+  };
+  writeFileSync(path.join(cwd, 'claim.json'), JSON.stringify(input));
+  // These are two distinct legal names on POSIX and Windows.
+  const neighbor = path.join(cwd, 'audit.json');
+  writeFileSync(neighbor, 'unrelated preexisting file');
+  const audit = runCli(
+    [
+      'freshness',
+      'claim.json',
+      '--out',
+      ' audit.json',
+      '--as-of',
+      ' 2026-12-20 ',
+      '--expiring-within',
+      ' 14 ',
+      '--json',
+    ],
+    cwd
+  );
+  assert.equal(audit.status, 0, audit.stderr);
+  assert.equal(readFileSync(neighbor, 'utf8'), 'unrelated preexisting file');
+  const written = JSON.parse(
+    readFileSync(path.join(cwd, ' audit.json'), 'utf8')
+  );
+  assert.equal(written.receiptDigest, JSON.parse(audit.stdout).receiptDigest);
+});
+
+test('freshness verify uses the exact --pack path including a leading space', (t) => {
+  const cwd = withTempDir(t, 'knolo-freshness-verify-path-');
+  const image = core.createKnowledgeImageV5({
+    actor: 'knolo-box',
+    objects: [
+      {
+        kind: 'chunk',
+        bytes: new TextEncoder().encode(
+          'source: handbook.md\nowner: support\nreview_by: 2027-03-01\n\nPolicy text.'
+        ),
+        meta: { scope: 'docs', path: 'handbook.md' },
+      },
+    ],
+  });
+  const pack = ' knowledge.v5';
+  writeFileSync(path.join(cwd, pack), Buffer.from(image.bytes));
+  writeFileSync(path.join(cwd, 'knowledge.v5'), 'unrelated file');
+  const audit = runCli(
+    [
+      'freshness',
+      pack,
+      '--as-of',
+      '2026-12-20',
+      '--out',
+      'receipt.json',
+      '--json',
+    ],
+    cwd
+  );
+  assert.equal(audit.status, 0, audit.stderr);
+  const verify = runCli(
+    ['freshness', 'verify', 'receipt.json', '--pack', pack, '--json'],
+    cwd
+  );
+  assert.equal(verify.status, 0, verify.stderr);
+  assert.equal(JSON.parse(verify.stdout).replayedImage, true);
 });
