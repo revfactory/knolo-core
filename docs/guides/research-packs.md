@@ -101,7 +101,7 @@ knolo mount add "sha256:<64 hex>" \
   --agent reviewer
 ```
 
-A pack from `@knolo/cli@6.2.13` or older commits a policy that denies every
+A pack from `@knolo/cli@6.2.14` or older commits a policy that denies every
 search. Package its sources again to mount it.
 
 ```bash
