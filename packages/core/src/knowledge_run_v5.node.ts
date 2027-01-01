@@ -24,6 +24,8 @@ import {
   failKnowledgeRunV1,
   ownKnowledgeRunStepV1,
   ownKnowledgeRunV1,
+  recordKnowledgeRunToolCallV1,
+  recordKnowledgeRunToolResultV1,
   resumeKnowledgeRunV1,
   serializeKnowledgeRunV1,
   startKnowledgeRunV1,
@@ -119,6 +121,23 @@ export class DurableKnowledgeRunStoreV5 {
   }
   fail(error: string, at: number): KnowledgeRunV1 {
     return this.step(failKnowledgeRunV1(this.current, error, at));
+  }
+  toolCall(
+    event: { callId: string; tool: string; inputDigest: `sha256-${string}` },
+    at: number
+  ): KnowledgeRunV1 {
+    return this.step(recordKnowledgeRunToolCallV1(this.current, event, at));
+  }
+  toolResult(
+    event: {
+      callId: string;
+      outputDigest: `sha256-${string}`;
+      status: 'ok' | 'error';
+      errorCode?: string;
+    },
+    at: number
+  ): KnowledgeRunV1 {
+    return this.step(recordKnowledgeRunToolResultV1(this.current, event, at));
   }
 
   close(): void {
