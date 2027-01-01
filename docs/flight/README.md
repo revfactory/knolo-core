@@ -115,7 +115,7 @@ knolo mount add "sha256:<64 hex>" --path flight.knolo --policy flight.policy.jso
   --config knolo-mcp.json --audit-dir audit --id flight
 ```
 
-`<64 hex>` is the SHA-256 of the image file. An image from `@knolo/cli@6.2.13` or older commits a policy that denies every search. Ingest its events and log again to mount it.
+`<64 hex>` is the SHA-256 of the image file. An image from `@knolo/cli@6.2.14` or older commits a policy that denies every search. Ingest its events and log again to mount it.
 
 This slice does not add a flight tool and it does not call a model.
 
