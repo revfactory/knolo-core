@@ -2,6 +2,7 @@ import { readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { BoxError } from './errors.js';
+import { canonicalBoxPath, storedBoxPath } from './paths.js';
 
 export const SCOPE_NAMES = [
   'files',
@@ -56,12 +57,12 @@ function defaultScopes(
     files: { roots: [] },
     skills: {
       roots: [
-        path.join(grokHome, 'skills'),
-        path.join(grokHome, 'bundled', 'skills'),
+        storedBoxPath(path.join(grokHome, 'skills')),
+        storedBoxPath(path.join(grokHome, 'bundled', 'skills')),
       ],
     },
-    memory: { roots: [path.join(grokHome, 'memory-v2')] },
-    transcripts: { roots: [path.join(grokHome, 'sessions')] },
+    memory: { roots: [storedBoxPath(path.join(grokHome, 'memory-v2'))] },
+    transcripts: { roots: [storedBoxPath(path.join(grokHome, 'sessions'))] },
   };
 }
 
@@ -73,12 +74,12 @@ export function defaultBoxConfig(
   if (envGrokHome && envGrokHome.includes('\0')) {
     throw new BoxError('BOX_CONFIG', 'GROK_HOME must not contain NUL bytes.');
   }
-  const grokHome = path.resolve(
+  const grokHome = storedBoxPath(
     expandPath(envGrokHome || path.join(home, '.grok'), home, '')
   );
   const identity = resolveIdentity({}, env);
   return {
-    output: path.join(home, '.knolo', 'box'),
+    output: storedBoxPath(path.join(home, '.knolo', 'box')),
     grokHome,
     agents: ['box'],
     agentId: identity.agentId,
@@ -151,13 +152,12 @@ export async function loadBoxConfig(
   // Relative paths in the file are relative to the file, not to the shell
   // that runs the command. The MCP autoRebuild hook and a background watch
   // start from another working directory with the same --config path.
-  const configDir = path.dirname(path.resolve(configPath));
+  const configDir = path.dirname(canonicalBoxPath(configPath));
   const rawGrokHome = Object.hasOwn(record, 'grokHome')
     ? checkedPathString(record.grokHome, 'grokHome')
     : base.grokHome;
-  const grokHome = path.resolve(
-    configDir,
-    expandPath(rawGrokHome, home, base.grokHome)
+  const grokHome = storedBoxPath(
+    path.resolve(configDir, expandPath(rawGrokHome, home, base.grokHome))
   );
   const identity = resolveIdentity(record, env);
   const agents = Object.hasOwn(record, 'agents')
@@ -191,13 +191,15 @@ export async function loadBoxConfig(
     ? checkedPathString(record.output, 'output')
     : base.output;
   return {
-    output: path.resolve(configDir, expandPath(rawOutput, home, grokHome)),
+    output: storedBoxPath(
+      path.resolve(configDir, expandPath(rawOutput, home, grokHome))
+    ),
     grokHome,
     agents,
     agentId: identity.agentId,
     ...(identity.sessionId ? { sessionId: identity.sessionId } : {}),
     autoRebuild: identity.autoRebuild,
-    configPath: path.resolve(configPath),
+    configPath: storedBoxPath(configPath),
     scopes,
   };
 }
@@ -379,7 +381,9 @@ function rootList(
     if (typeof item !== 'string' || !item.trim() || item.includes('\0')) {
       throw new BoxError('BOX_CONFIG', 'Scope roots must be paths.');
     }
-    resolved.push(path.resolve(configDir, expandPath(item, home, grokHome)));
+    resolved.push(
+      storedBoxPath(path.resolve(configDir, expandPath(item, home, grokHome)))
+    );
   }
   return resolved;
 }
