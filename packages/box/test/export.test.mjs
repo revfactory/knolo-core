@@ -105,7 +105,10 @@ async function assertMarkdownCitations(lines, ranges) {
   const source = 'source: skills/refund-notes/SKILL.md';
   const expected = ranges.map(([start, end]) => {
     const locator = `lines ${start}-${end}`;
-    const body = lines.slice(start - 1, end).join('\n');
+    const body = lines
+      .slice(start - 1, end)
+      .join('\n')
+      .trim();
     return { locator, text: `${source}\nlocator: ${locator}\n\n${body}` };
   });
   for (const [name, eol] of Object.entries(endings)) {
@@ -137,6 +140,34 @@ test('Markdown citations preserve line ranges and text for LF, CRLF, and lone CR
   );
 });
 
+test('Markdown citations split on ATX headings indented by up to three spaces', async () => {
+  await assertMarkdownCitations(
+    [
+      'Intro',
+      'Context',
+      ' # First',
+      'One',
+      '  ## Second',
+      'Two',
+      '   ### Third',
+      'Three',
+    ],
+    [
+      [1, 2],
+      [3, 4],
+      [5, 6],
+      [7, 8],
+    ]
+  );
+});
+
+test('Markdown heading-like lines indented by four spaces do not split citations', () => {
+  assert.deepEqual(
+    markdownRanges(['Intro', '    ## Indented code, not a heading', 'Context']),
+    [[1, 3]]
+  );
+});
+
 test('Markdown citations keep shell comments with their fenced example', async () => {
   await assertMarkdownCitations(
     [
@@ -155,12 +186,141 @@ test('Markdown citations keep shell comments with their fenced example', async (
   );
 });
 
+test('Markdown citations split blockquote-contained ATX headings', async () => {
+  await assertMarkdownCitations(
+    ['> # Alpha', '> alpha-only', '', '> # Beta', '> beta-only'],
+    [
+      [1, 3],
+      [4, 5],
+    ]
+  );
+  await assertMarkdownCitations(
+    [
+      '> > # Nested Alpha',
+      '> > alpha-only',
+      '> > # Nested Beta',
+      '> > beta-only',
+    ],
+    [
+      [1, 2],
+      [3, 4],
+    ]
+  );
+});
+
+test('Markdown citations end a blockquote fence when its container ends', async () => {
+  await assertMarkdownCitations(
+    [
+      '> # Examples',
+      '> ```md',
+      '> # not a citation boundary',
+      'plain after the blockquote',
+      '# Live heading',
+      'live body',
+    ],
+    [
+      [1, 4],
+      [5, 6],
+    ]
+  );
+});
+
+test('Markdown citations ignore headings inside blockquote fences', async () => {
+  await assertMarkdownCitations(
+    [
+      '> # Examples',
+      '> ```md',
+      '> # not a citation boundary',
+      '> ```',
+      '> # Live heading',
+      '> live body',
+    ],
+    [
+      [1, 4],
+      [5, 6],
+    ]
+  );
+});
+
 function markdownRanges(lines) {
   return sliceText(lines.join('\n'), true).map(({ startLine, endLine }) => [
     startLine,
     endLine,
   ]);
 }
+
+test('Markdown keeps YAML comments with their skill metadata', () => {
+  const lines = [
+    '---',
+    'name: search-and-cite',
+    '# Shared with the CLI',
+    'description: |',
+    '  Search the mounted index.',
+    '---',
+    '# Usage',
+    'Cite the result.',
+  ];
+  for (const eol of ['\n', '\r\n', '\r']) {
+    assert.deepEqual(sliceText(lines.join(eol), true), [
+      { startLine: 1, endLine: 6, text: lines.slice(0, 6).join('\n') },
+      { startLine: 7, endLine: 8, text: lines.slice(6).join('\n') },
+    ]);
+  }
+});
+
+test('A fence inside a YAML block scalar cannot hide body headings', () => {
+  const lines = [
+    '---',
+    'description: |',
+    '  ~~~',
+    '---',
+    '# Usage',
+    '~~~sh',
+    '# Step',
+    '~~~',
+    '## Next',
+  ];
+  assert.deepEqual(markdownRanges(lines), [
+    [1, 4],
+    [5, 8],
+    [9, 9],
+  ]);
+});
+
+test('A horizontal rule or an unfinished header cannot hide headings', () => {
+  for (const lines of [
+    ['---', '# Heading', 'Body', '---'],
+    ['---', '# Heading', '---'],
+    ['---', 'name: example', '# Heading'],
+    ['---', 'name: example', '# Heading', 'Prose', '---'],
+    ['Intro', '---', 'name: example', '# Heading', '---'],
+  ]) {
+    const heading = lines.indexOf('# Heading');
+    assert.deepEqual(markdownRanges(lines), [
+      [1, heading],
+      [heading + 1, lines.length],
+    ]);
+  }
+});
+
+test('Metadata respects the line window and plain text stays literal', () => {
+  const lines = [
+    '\uFEFF---',
+    ...Array(79).fill('# comment'),
+    'name: example',
+    '---',
+    '# Usage',
+  ];
+  assert.deepEqual(markdownRanges(lines), [
+    [1, 80],
+    [81, 82],
+    [83, 83],
+  ]);
+  const text = '---\nname: example\n# comment\n---\n# Usage';
+  assert.deepEqual(sliceText(text, false), [
+    { startLine: 1, endLine: 5, text },
+  ]);
+});
 
 test('Markdown fences close only on a matching run with optional whitespace', () => {
   for (const marker of ['`', '~']) {
@@ -183,6 +343,27 @@ test('Markdown fences close only on a matching run with optional whitespace', ()
       [1, 11],
       [12, 12],
     ]);
+  }
+});
+
+test('Markdown headings inside supported HTML blocks do not split citations', () => {
+  for (const [lines, expected] of [
+    [
+      ['<!--', '# comment text', '-->', '# Outside', 'Following text'],
+      [
+        [1, 3],
+        [4, 5],
+      ],
+    ],
+    [
+      ['<div>', '# internal', '</div>', '', '# Outside', 'Following text'],
+      [
+        [1, 4],
+        [5, 6],
+      ],
+    ],
+  ]) {
+    assert.deepEqual(markdownRanges(lines), expected);
   }
 });
 
