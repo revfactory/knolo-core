@@ -17,7 +17,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runReceiptCli } from '../bin/receipt.mjs';
-import { cachePath } from '../bin/registry/lockfile.mjs';
+import { cachePath, upsertLockfile } from '../bin/registry/lockfile.mjs';
 
 const coreUrl = pathToFileURL(
   path.resolve(
@@ -1770,6 +1770,63 @@ test('cite v2 answerRoot matches cortexAnswerRoot', async () => {
   }
 });
 
+test('cite binds and verifies the trace file written by cortex ask', async (t) => {
+  const { cwd, home } = await layout();
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await exportQuery(cwd, home);
+  const ask = spawnSync(
+    process.execPath,
+    [
+      cliPath,
+      'cortex',
+      'ask',
+      'skills.v5',
+      '--question',
+      'billing',
+      '--out',
+      'trace.json',
+    ],
+    { cwd, encoding: 'utf8' }
+  );
+  assert.equal(ask.status, 0, ask.stderr);
+  const tracePath = path.join(cwd, 'trace.json');
+  const trace = JSON.parse(await readFile(tracePath, 'utf8'));
+  const text = path.join(cwd, 'answer.txt');
+  await writeFile(text, trace.answer.text);
+  const run = (...args) =>
+    runReceiptCli(
+      [
+        'cite',
+        ...args,
+        '--pack',
+        'skills.v5',
+        '--answer',
+        'answer.txt',
+        '--cortex-answer',
+        'trace.json',
+      ],
+      { core, cwd, homeDir: home, print: () => {} }
+    );
+  const answer = await run('refund.receipt.json', '--out', 'verified.json');
+  assert.equal(answer.answerRoot, trace.receipt.answerRoot);
+  const { cortexAnswerRoot } = await import('@knolo/core/cortex');
+  assert.equal(answer.answerRoot, cortexAnswerRoot(trace.answer));
+  const verify = () =>
+    run('--verify-answer', 'verified.json', '--receipt', 'refund.receipt.json');
+  assert.equal((await verify()).ok, true);
+
+  await writeFile(text, trace.answer.text + '!');
+  await assert.rejects(
+    run('refund.receipt.json'),
+    /Cortex answer text does not match/
+  );
+  await writeFile(text, trace.answer.text);
+  trace.receipt.answerRoot = 'sha256-' + '0'.repeat(64);
+  await writeFile(tracePath, JSON.stringify(trace));
+  await assert.rejects(verify(), /Trace roots do not match/);
+});
+
 test('cite resolves a previous lockfile pin from history when the bytes are cached', async () => {
   const { cwd, home } = await layout();
   try {
@@ -1828,5 +1885,68 @@ test('cite resolves a previous lockfile pin from history when the bytes are cach
   } finally {
     await rm(cwd, { recursive: true, force: true });
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('verify and cite use the exact cached pin after a version is replaced', async (t) => {
+  const { cwd, home } = await layout();
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const name = 'hiveforensicsai/refund-notes';
+  const ref = `${name}@1.0.0`;
+  const original = await exportQuery(cwd, home);
+  const digest = sha256(original.bytes);
+  const cached = cachePath(home, digest);
+  await mkdir(path.dirname(cached), { recursive: true });
+  const install = async (version, image) => {
+    const sha = sha256(image.bytes);
+    await writeFile(cachePath(home, sha), image.bytes);
+    await upsertLockfile({
+      cwd,
+      registry: 'https://hub.example',
+      manifest: { name, version, sha256: sha, stateRoot: image.stateRoot },
+      force: true,
+    });
+  };
+  const run = (action) =>
+    runReceiptCli([action, 'refund.receipt.json', '--pack', ref], {
+      core,
+      cwd,
+      homeDir: home,
+      print: () => {},
+    });
+  await install('1.0.0', original);
+  const replacement = imageWith('revised billing note');
+  await install('1.0.0', replacement);
+  for (const action of ['verify', 'cite']) {
+    const report = await run(action);
+    assert.equal((report.pack ?? report).byteSha256, digest);
+  }
+  await install('2.0.0', imageWith('new billing instructions'));
+  assert.equal((await run('verify')).byteSha256, digest);
+  assert.equal((await run('cite')).pack.stateRoot, original.stateRoot);
+  const lockPath = path.join(cwd, 'knolo.lock.json');
+  const saved = await readFile(lockPath, 'utf8');
+  const lock = JSON.parse(saved);
+  const old = lock.packs[name].history[0];
+  old.stateRoot = replacement.stateRoot;
+  await writeFile(lockPath, JSON.stringify(lock));
+  await assert.rejects(
+    run('verify'),
+    /stateRoot does not match the lockfile pin/
+  );
+  old.version = '0.9.0';
+  await writeFile(lockPath, JSON.stringify(lock));
+  await assert.rejects(run('cite'), /digest does not match a lockfile pin/);
+  await writeFile(lockPath, saved);
+
+  await writeFile(cached, replacement.bytes);
+  await assert.rejects(run('cite'), /bytes do not match the lockfile pin/);
+  await rm(cached);
+  for (const action of ['verify', 'cite']) {
+    await assert.rejects(
+      run(action),
+      /not in the local cache.*does not contact a registry/
+    );
   }
 });

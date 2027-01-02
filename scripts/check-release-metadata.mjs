@@ -86,7 +86,13 @@ for (const relativePath of npmPackages) {
             : relativePath === 'packages/cli/package.json' &&
                 name === '@knolo/exchange'
               ? '^0.1.1'
-              : coreRange;
+              : relativePath === 'packages/cli/package.json' &&
+                  name === '@knolo/runlog'
+                ? '^0.1.0'
+                : relativePath === 'packages/cli/package.json' &&
+                    name === '@knolo/tools'
+                  ? '^0.2.5'
+                  : coreRange;
         assert.equal(
           range,
           expected,
@@ -125,6 +131,53 @@ const pythonProject = readFileSync(
 const pythonInit = readFileSync(
   path.join(root, 'packages/core-python/src/knolo/__init__.py'),
   'utf8'
+);
+const corePackage = readJson('packages/core/package.json');
+const cliPackage = readJson('packages/cli/package.json');
+const readme = readFileSync(path.join(root, 'README.md'), 'utf8');
+const docsReadme = readFileSync(path.join(root, 'docs/README.md'), 'utf8');
+assert.equal(
+  readme.includes(
+    `This tree's \`@knolo/core\` package is \`${corePackage.version}\``
+  ),
+  true,
+  `README.md must name the current @knolo/core version ${corePackage.version} from packages/core/package.json.`
+);
+assert.equal(
+  readme.includes(
+    `This tree's core package file is \`${corePackage.version}\``
+  ),
+  true,
+  `README.md must keep the core package file version ${corePackage.version}.`
+);
+assert.equal(
+  readme.includes(
+    `This tree's \`@knolo/cli\` package file is \`${cliPackage.version}\``
+  ),
+  true,
+  `README.md must name the current @knolo/cli version ${cliPackage.version} from packages/cli/package.json.`
+);
+assert.equal(
+  docsReadme.includes(
+    `The current \`@knolo/core\` package in this repository is ${corePackage.version}.`
+  ),
+  true,
+  `docs/README.md must name the current @knolo/core version ${corePackage.version}.`
+);
+assert.equal(
+  readme.includes('https://www.knolo.dev/docs'),
+  true,
+  'README.md must link to https://www.knolo.dev/docs.'
+);
+assert.equal(
+  readme.includes('This tree is Knolo 6.2.0'),
+  false,
+  'README.md still describes the tree as Knolo 6.2.0.'
+);
+assert.equal(
+  readme.includes('publish `6.1.0`'),
+  false,
+  'README.md still lists publishing 6.1.0 as unfinished work.'
 );
 assert.match(pythonProject, new RegExp(`version = "${pythonVersion}"`));
 assert.match(pythonInit, new RegExp(`__version__ = "${pythonVersion}"`));
@@ -192,6 +245,16 @@ assert.equal(aiSdkPackage.dependencies?.['@knolo/tools'], '^0.2.2');
 assert.equal(aiSdkPackage.peerDependencies?.ai, '^7.0.0');
 assert.equal(aiSdkPackage.dependencies?.ai, undefined);
 assert.equal(aiSdkPackage.devDependencies?.ai, '7.0.166');
+
+const runlogVersion = '0.1.0';
+const runlogPackage = readJson('packages/runlog/package.json');
+assert.equal(runlogPackage.name, '@knolo/runlog');
+assert.equal(runlogPackage.version, runlogVersion);
+assert.equal(runlogPackage.license, 'Apache-2.0');
+assert.notEqual(runlogPackage.private, true);
+assert.equal(runlogPackage.publishConfig?.access, 'public');
+assert.equal(runlogPackage.engines?.node, '>=20');
+assert.equal(runlogPackage.dependencies?.['@knolo/core'], toolsKiteCoreRange);
 
 const mastraVersion = '0.1.3';
 const mastraPackage = readJson('packages/mastra/package.json');
@@ -267,5 +330,5 @@ assert.equal(openclawPackage.dependencies?.['@knolo/tools'], '^0.1.0');
 assert.equal(openclawPackage.engines?.node, '>=24.16.0');
 
 console.log(
-  `Release metadata passed for npm ${releaseVersion} with core ${coreReleaseVersion} and CLI ${cliReleaseVersion}. Rust and ICP stay ${platformVersion}. Python is ${pythonVersion}. @knolo/tools is ${toolsVersion}. @knolo/mcp is ${mcpVersion}. @knolo/ai-sdk is ${aiSdkVersion}. @knolo/mastra is ${mastraVersion} and is not published. @knolo/openai-agents is ${openaiAgentsVersion} and is not published. n8n-nodes-knolo is ${n8nNodesVersion} and is not published. @knolo/openclaw stays ${openclawVersion}. @knolo/box is 0.1.4.`
+  `Release metadata passed for npm ${releaseVersion} with core ${coreReleaseVersion} and CLI ${cliReleaseVersion}. Rust and ICP stay ${platformVersion}. Python is ${pythonVersion}. @knolo/tools is ${toolsVersion}. @knolo/mcp is ${mcpVersion}. @knolo/ai-sdk is ${aiSdkVersion}. @knolo/mastra is ${mastraVersion} and is not published. @knolo/openai-agents is ${openaiAgentsVersion} and is not published. n8n-nodes-knolo is ${n8nNodesVersion} and is not published. @knolo/runlog is ${runlogVersion} and is not published. @knolo/openclaw stays ${openclawVersion}. @knolo/box is 0.1.4.`
 );
