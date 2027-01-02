@@ -67,6 +67,14 @@ function assertSameDecoding(bytes) {
   }
 }
 
+test('native decoder preserves a leading byte order mark like the fallback', () => {
+  const nativeDecoder = getTextDecoder();
+  const input = Uint8Array.from([0xef, 0xbb, 0xbf, 0x61]);
+  const decoded = nativeDecoder.decode(input);
+  assert.equal(decoded, '\uFEFFa');
+  assert.deepEqual([...getTextEncoder().encode(decoded)], [...input]);
+});
+
 test('the fallback codecs are not the native ones', () => {
   assert.equal(encoder instanceof TextEncoder, false);
   assert.equal(decoder instanceof TextDecoder, false);
@@ -220,6 +228,8 @@ test('the publish check scans BOM-prefixed text for secrets without TextDecoder'
 // The modules read the native codecs while they load, so this needs a process.
 function runCoreWithout(missing) {
   const script = `
+    // Node loads its fetch classes on first use, and they need TextDecoder.
+    void globalThis.Response;
     for (const name of ${JSON.stringify(missing)}) delete globalThis[name];
     const core = await import(${JSON.stringify(new URL('../dist/index.js', import.meta.url).href)});
     const text = 'Die Pumpe läuft. 펌프 🚀';
