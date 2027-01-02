@@ -96,6 +96,33 @@ def test_v5_query_is_deterministic_over_utf8_objects(image_bytes: bytes):
     assert query_knowledge_image_v5(image, 'FROM metadata SEARCH "missing" LIMIT 10').hits == ()
 
 
+def test_v5_eql_boolean_and_null_literals_are_case_insensitive(image_bytes: bytes):
+    metas = [
+        {"name": "enabled", "flag": True},
+        {"name": "disabled", "flag": False},
+        {"name": "unset", "flag": None},
+    ]
+    image = replace(
+        mount_knowledge_image_v5(image_bytes),
+        objects=tuple(
+            KnowledgeObjectV5(f"sha256-{index:064x}", "note", meta["name"].encode("utf-8"), meta)
+            for index, meta in enumerate(metas, start=1)
+        ),
+    )
+    names = {obj.id: obj.meta["name"] for obj in image.objects}
+    for upper, lower, expected in [
+        ("TRUE", "true", "enabled"),
+        ("FALSE", "false", "disabled"),
+        ("NULL", "null", "unset"),
+    ]:
+        upper_result = query_knowledge_image_v5(image, f"FROM note WHERE meta.flag = {upper}")
+        lower_result = query_knowledge_image_v5(image, f"FROM note WHERE meta.flag = {lower}")
+        assert upper_result.plan == lower_result.plan
+        assert upper_result.plan_root == lower_result.plan_root
+        assert upper_result.result_root == lower_result.result_root
+        assert [names[hit.object_id] for hit in upper_result.hits] == [expected]
+
+
 def test_v5_eql_finds_an_object_kind_with_capital_letters(image_bytes: bytes):
     image = mount_knowledge_image_v5(image_bytes)
     policy = KnowledgeObjectV5("sha256-" + "a" * 64, "Policy", b"refund policy", {"team": "a"})

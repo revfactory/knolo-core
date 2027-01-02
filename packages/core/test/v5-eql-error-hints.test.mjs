@@ -19,7 +19,7 @@ test('a V5 EQL error says how to write what it refuses', () => {
     ],
     ['WHERE meta.source = faq', `Invalid V5 EQL literal: faq. ${literal}`],
     ['WHERE meta.page = 1.5', `Invalid V5 EQL literal: 1.5. ${literal}`],
-    ['WHERE meta.draft = TRUE', `Invalid V5 EQL literal: TRUE. ${literal}`],
+    ['WHERE meta.draft = yes', `Invalid V5 EQL literal: yes. ${literal}`],
     ['WHERE meta.page > 1', `Invalid V5 EQL token: >. ${equality}`],
     ['WHERE meta.page != 1', `Invalid V5 EQL token: !. ${equality}`],
     [
