@@ -134,5 +134,8 @@ test('evaluateKar accepts a valid plan that lists more than 25,000 evidence ids'
   const witness = new Array(25_000).fill({ nodeId: 'n1' });
   const objects = { ...plan, anchor: { mode: 'supplied', witness } };
   assert.equal(validateKarPlan(objects).ok, true);
-  assert.equal(evaluateKar(session, { proposition: 'Refund?', plan: objects }).status, 'PLAN_INVALID');
+  assert.equal(
+    evaluateKar(session, { proposition: 'Refund?', plan: objects }).status,
+    'PLAN_INVALID'
+  );
 });
