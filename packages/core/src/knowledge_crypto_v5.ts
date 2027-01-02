@@ -286,33 +286,44 @@ type SnappedAuthorityKeyring = {
 };
 
 function snapshotAuthorityKeyring(keyring: unknown): SnappedAuthorityKeyring {
-  if (!isRecordObject(keyring)) {
-    return { keyringRoot: undefined, keys: null };
-  }
-  const keyringRoot = ownField(keyring, 'keyringRoot') as Digest | undefined;
-  const rawKeys = ownField(keyring, 'keys');
-  if (!Array.isArray(rawKeys)) {
-    return { keyringRoot, keys: null };
-  }
-  const keys: SnappedAuthorityKey[] = [];
-  for (let i = 0; i < rawKeys.length; i += 1) {
-    if (!own(rawKeys, i)) {
+  let keyringRoot: Digest | undefined;
+  let rawKeys: unknown;
+  try {
+    if (!isRecordObject(keyring)) {
+      return { keyringRoot: undefined, keys: null };
+    }
+    keyringRoot = ownField(keyring, 'keyringRoot') as Digest | undefined;
+    rawKeys = ownField(keyring, 'keys');
+    if (!Array.isArray(rawKeys)) {
       return { keyringRoot, keys: null };
     }
-    const entry = rawKeys[i];
-    if (!isRecordObject(entry)) {
-      continue;
+  } catch {
+    return { keyringRoot: undefined, keys: null };
+  }
+  const keys: SnappedAuthorityKey[] = [];
+  try {
+    const length = rawKeys.length;
+    for (let i = 0; i < length; i += 1) {
+      if (!own(rawKeys, i)) {
+        return { keyringRoot, keys: null };
+      }
+      const entry = rawKeys[i];
+      if (!isRecordObject(entry)) {
+        continue;
+      }
+      const rawPublicKey = ownField(entry, 'publicKey');
+      const snappedKey = snapshotUint8Array(rawPublicKey);
+      keys.push({
+        principal: ownField(entry, 'principal'),
+        keyId: ownField(entry, 'keyId'),
+        publicKey: snappedKey && snappedKey.byteLength === 32 ? snappedKey : undefined,
+        revokedAt: ownField(entry, 'revokedAt'),
+        notBefore: ownField(entry, 'notBefore'),
+        notAfter: ownField(entry, 'notAfter'),
+      });
     }
-    const rawPublicKey = ownField(entry, 'publicKey');
-    const snappedKey = snapshotUint8Array(rawPublicKey);
-    keys.push({
-      principal: ownField(entry, 'principal'),
-      keyId: ownField(entry, 'keyId'),
-      publicKey: snappedKey && snappedKey.byteLength === 32 ? snappedKey : undefined,
-      revokedAt: ownField(entry, 'revokedAt'),
-      notBefore: ownField(entry, 'notBefore'),
-      notAfter: ownField(entry, 'notAfter'),
-    });
+  } catch {
+    return { keyringRoot, keys: null };
   }
   return { keyringRoot, keys };
 }
@@ -364,38 +375,51 @@ function snapshotRotationRecord<T extends UnsignedKnowledgeKeyRotationV1>(
 }
 
 function snapshotRotationKeyring(keyring: unknown): KnowledgeAuthorityKeyringV1 {
-  if (!isRecordObject(keyring)) {
+  let rawKeys: unknown;
+  let rawRotations: unknown;
+  try {
+    if (!isRecordObject(keyring)) {
+      throw new Error('V5 authority keyring must be an object.');
+    }
+    rawKeys = ownField(keyring, 'keys');
+    rawRotations = ownField(keyring, 'rotations');
+    if (!Array.isArray(rawKeys) || !Array.isArray(rawRotations)) {
+      throw new Error('V5 authority keyring keys and rotations must be arrays.');
+    }
+  } catch {
     throw new Error('V5 authority keyring must be an object.');
   }
-  const rawKeys = ownField(keyring, 'keys');
-  const rawRotations = ownField(keyring, 'rotations');
-  if (!Array.isArray(rawKeys) || !Array.isArray(rawRotations)) {
-    throw new Error('V5 authority keyring keys and rotations must be arrays.');
-  }
   const keys: KnowledgeAuthorityKeyringV1['keys'] = [];
-  for (let i = 0; i < rawKeys.length; i += 1) {
-    if (!own(rawKeys, i)) {
-      throw new Error('V5 authority keyring keys must not be sparse.');
-    }
-    const entry = snapshotOwnFields<KnowledgeAuthorityKeyringV1['keys'][number]>(
-      rawKeys[i],
-      'V5 authority keyring key',
-    );
-    keys.push(entry);
-  }
   const rotations: KnowledgeAuthorityKeyringV1['rotations'] = [];
-  for (let i = 0; i < rawRotations.length; i += 1) {
-    if (!own(rawRotations, i)) {
-      throw new Error('V5 authority keyring rotations must not be sparse.');
+  try {
+    for (let i = 0; i < rawKeys.length; i += 1) {
+      if (!own(rawKeys, i)) {
+        throw new Error('V5 authority keyring keys must not be sparse.');
+      }
+      const entry = snapshotOwnFields<KnowledgeAuthorityKeyringV1['keys'][number]>(
+        rawKeys[i],
+        'V5 authority keyring key',
+      );
+      keys.push(entry);
     }
-    const entry = snapshotOwnFields<KnowledgeAuthorityKeyringV1['rotations'][number]>(
-      rawRotations[i],
-      'V5 authority keyring rotation',
-    );
-    rotations.push(entry);
+    for (let i = 0; i < rawRotations.length; i += 1) {
+      if (!own(rawRotations, i)) {
+        throw new Error('V5 authority keyring rotations must not be sparse.');
+      }
+      const entry = snapshotOwnFields<KnowledgeAuthorityKeyringV1['rotations'][number]>(
+        rawRotations[i],
+        'V5 authority keyring rotation',
+      );
+      rotations.push(entry);
+    }
+    const out = snapshotOwnFields<KnowledgeAuthorityKeyringV1>(keyring, 'V5 authority keyring');
+    return { ...out, keys, rotations };
+  } catch (error) {
+    if (error instanceof Error && /^V5 authority keyring/.test(error.message)) {
+      throw error;
+    }
+    throw new Error('V5 authority keyring must be an object.');
   }
-  const out = snapshotOwnFields<KnowledgeAuthorityKeyringV1>(keyring, 'V5 authority keyring');
-  return { ...out, keys, rotations };
 }
 
 function makeRotationResolver(
@@ -403,6 +427,14 @@ function makeRotationResolver(
   now: number,
 ): (principal: string, algorithm: string, keyId?: string) => Uint8Array | undefined {
   return (principal: string, algorithm: string, keyId?: string): Uint8Array | undefined => {
+    if (
+      typeof now !== 'number' ||
+      !Number.isSafeInteger(now) ||
+      now < 0 ||
+      Object.is(now, -0)
+    ) {
+      return undefined;
+    }
     if (algorithm !== 'Ed25519' || !keyId) return undefined;
     const matches = keys.filter(
       (key) => key.principal === principal && key.algorithm === algorithm && key.keyId === keyId,
@@ -622,6 +654,10 @@ function isValidExchangeKeyTimestamp(value: unknown): value is number | undefine
   );
 }
 
+function isValidVerificationNow(now: unknown): now is number {
+  return typeof now === 'number' && Number.isSafeInteger(now) && now >= 0 && !Object.is(now, -0);
+}
+
 function ed25519ExchangeVerifier(keyring: Ed25519AuthorityKeyringV1, now: number, cryptoLike?: { subtle: SubtleCrypto }): { expectedKeyringRoot: Digest | undefined; resolveKey: KnowledgeExchangeVerificationOptionsV1['resolveKey']; verifySignature: KnowledgeExchangeVerificationOptionsV1['verifySignature'] } {
   const subtle = resolveSubtle(cryptoLike, 'verification');
   const snapped = snapshotAuthorityKeyring(keyring);
@@ -629,6 +665,7 @@ function ed25519ExchangeVerifier(keyring: Ed25519AuthorityKeyringV1, now: number
   // and picks the HTTP status from its words. A name from the record could change
   // the status, and the peer could find out which keys this keyring has.
   const resolveKey = (principal: string, algorithm: string, keyId?: string): Uint8Array | undefined => {
+    if (!isValidVerificationNow(now)) throw new Error('V5 exchange verification timestamp is invalid.');
     if (algorithm !== 'Ed25519' || !keyId || !snapped.keys) return undefined;
     const matches = snapped.keys.filter((key) => key.principal === principal && key.keyId === keyId);
     if (matches.length !== 1) return undefined;
@@ -693,9 +730,10 @@ function ed25519AuthorityVerifier(keyring: Ed25519AuthorityKeyringV1, time: numb
   const subtle = resolveSubtle(cryptoLike, 'verification');
   const snapped = snapshotAuthorityKeyring(keyring);
   const resolveKey = (principal: string, algorithm: string, keyId?: string): Uint8Array | undefined => {
+    const now = typeof time === 'function' ? time() : time;
+    if (!isValidVerificationNow(now)) return undefined;
     const principalKeys = signerKeys(snapped, principal, algorithm, keyId, label);
     const signer = shownName(principal, 'this signer');
-    const now = typeof time === 'function' ? time() : time;
     if (keyId !== undefined) {
       const key = principalKeys[0];
       const publicKey = publicKeyBytes(key, signer, label);
