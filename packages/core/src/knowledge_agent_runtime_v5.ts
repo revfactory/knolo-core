@@ -4,6 +4,9 @@ import {
   completeKnowledgeRunV1,
   failKnowledgeRunV1,
   knowledgeRunInputRootV1,
+  knowledgeRunToolValueDigestV1,
+  recordKnowledgeRunToolCallV1,
+  recordKnowledgeRunToolResultV1,
   resumeKnowledgeRunV1,
   startKnowledgeRunV1,
   verifyKnowledgeRunV1,
@@ -11,6 +14,7 @@ import {
   type KnowledgeRunV1,
 } from './knowledge_run_v5.js';
 import type { CborValue } from './knowledge_image_v5.js';
+import { toolCallProblem, toolResultProblem } from './utils/tool_problem.js';
 import {
   isToolCallV1,
   isToolResultV1,
@@ -147,6 +151,13 @@ export type KnowledgeAgentExecutionOptionsV1 = {
   now?: () => number;
   maxSteps?: number;
   persist?: (run: KnowledgeRunV1) => void | Promise<void>;
+  recordToolCalls?: boolean;
+  onToolEvent?: (event: {
+    phase: 'call' | 'result';
+    callId: string;
+    tool: string;
+    value: unknown;
+  }) => void | Promise<void>;
 };
 
 export type KnowledgeAgentExecutionResultV1 = {
@@ -169,12 +180,24 @@ export async function executeKnowledgeAgentRunV1(
   const rawNow = ownValue(optRecord, 'now');
   if (rawNow !== undefined && typeof rawNow !== 'function')
     throw new Error('V5 agent execution clock must be a function.');
-  const rawExecuteTool = callOnHost(ownValue(optRecord, 'executeTool'), optRecord);
+  const rawExecuteTool = callOnHost(
+    ownValue(optRecord, 'executeTool'),
+    optRecord
+  );
   if (rawExecuteTool !== undefined && typeof rawExecuteTool !== 'function')
     throw new Error('V5 agent execution executeTool must be a function.');
   const rawPersist = callOnHost(ownValue(optRecord, 'persist'), optRecord);
   if (rawPersist !== undefined && typeof rawPersist !== 'function')
     throw new Error('V5 agent execution persist must be a function.');
+  const rawRecordToolCalls = ownValue(optRecord, 'recordToolCalls');
+  if (
+    rawRecordToolCalls !== undefined &&
+    typeof rawRecordToolCalls !== 'boolean'
+  )
+    throw new Error('V5 agent execution recordToolCalls must be a boolean.');
+  const rawOnToolEvent = ownValue(optRecord, 'onToolEvent');
+  if (rawOnToolEvent !== undefined && typeof rawOnToolEvent !== 'function')
+    throw new Error('V5 agent execution onToolEvent must be a function.');
   const rawAgent = ownValue(optRecord, 'agent');
   if (
     rawAgent !== undefined &&
@@ -211,6 +234,15 @@ export async function executeKnowledgeAgentRunV1(
     ((call: ToolCallV1) => ToolResultV1 | Promise<ToolResultV1>) | undefined;
   const persist = rawPersist as
     ((run: KnowledgeRunV1) => void | Promise<void>) | undefined;
+  const recordToolCalls = rawRecordToolCalls === true;
+  const onToolEvent = rawOnToolEvent as
+    | ((event: {
+        phase: 'call' | 'result';
+        callId: string;
+        tool: string;
+        value: unknown;
+      }) => void | Promise<void>)
+    | undefined;
   const agentSnapshot =
     rawAgent !== undefined
       ? snapshotAgent(rawAgent as unknown as Record<string, unknown>)
@@ -248,11 +280,15 @@ export async function executeKnowledgeAgentRunV1(
         ...(lastToolResult ? { lastToolResult } : {}),
       });
       if (!step || typeof step !== 'object' || Array.isArray(step))
-        throw new Error('V5 agent execution returned an invalid step.');
+        throw new Error(
+          'V5 agent execution returned an invalid step. It must be an object with a kind.'
+        );
       const stepRecord = step as unknown as Record<string, unknown>;
       const kind = ownValue(stepRecord, 'kind');
       if (kind !== 'tool' && kind !== 'checkpoint' && kind !== 'complete')
-        throw new Error('V5 agent execution returned an invalid step.');
+        throw new Error(
+          'V5 agent execution returned an invalid step. kind must be "tool", "checkpoint" or "complete".'
+        );
       if (kind === 'complete') {
         const rawResult = ownValue(stepRecord, 'result');
         const result =
@@ -278,7 +314,9 @@ export async function executeKnowledgeAgentRunV1(
         const rawCall = ownValue(stepRecord, 'call');
         const callSnapshot = snapshotOwnRecord(rawCall);
         if (!callSnapshot || !isToolCallV1(callSnapshot))
-          throw new Error('V5 agent execution returned an invalid tool call.');
+          throw new Error(
+            `V5 agent execution returned an invalid tool call. ${toolCallProblem(callSnapshot)}`
+          );
         if (callIds.has(callSnapshot.callId))
           throw new Error(
             `V5 agent execution repeated tool call: ${callSnapshot.callId}.`
@@ -290,17 +328,105 @@ export async function executeKnowledgeAgentRunV1(
           throw new Error(
             `V5 agent execution has no host executor for tool: ${callSnapshot.tool}.`
           );
-        const rawToolResult = await executeTool(callSnapshot);
+        if (recordToolCalls) {
+          run = recordKnowledgeRunToolCallV1(
+            run,
+            {
+              callId: callSnapshot.callId,
+              tool: callSnapshot.tool,
+              inputDigest: knowledgeRunToolValueDigestV1(callSnapshot.args),
+            },
+            timestamp(now)
+          );
+          run = await save(persist, run);
+          if (onToolEvent)
+            await onToolEvent({
+              phase: 'call',
+              callId: callSnapshot.callId,
+              tool: callSnapshot.tool,
+              value: callSnapshot.args,
+            });
+        }
+        let rawToolResult: ToolResultV1;
+        try {
+          rawToolResult = await executeTool(callSnapshot);
+        } catch (error) {
+          if (recordToolCalls) {
+            run = recordKnowledgeRunToolResultV1(
+              run,
+              {
+                callId: callSnapshot.callId,
+                outputDigest: knowledgeRunToolValueDigestV1({
+                  error: formatErrorMessage(error),
+                }),
+                status: 'error',
+                errorCode: 'tool_threw',
+              },
+              timestamp(now)
+            );
+            run = await save(persist, run);
+          }
+          throw error;
+        }
         const resultSnapshot = snapshotOwnRecord(rawToolResult);
         if (
           !resultSnapshot ||
           !isToolResultV1(resultSnapshot) ||
           resultSnapshot.callId !== callSnapshot.callId ||
           resultSnapshot.tool !== callSnapshot.tool
-        )
+        ) {
+          if (recordToolCalls) {
+            run = recordKnowledgeRunToolResultV1(
+              run,
+              {
+                callId: callSnapshot.callId,
+                outputDigest: knowledgeRunToolValueDigestV1({
+                  error: 'invalid_result',
+                }),
+                status: 'error',
+                errorCode: 'invalid_result',
+              },
+              timestamp(now)
+            );
+            run = await save(persist, run);
+          }
           throw new Error(
-            'V5 agent execution received an invalid or mismatched tool result.'
+            `V5 agent execution received an invalid or mismatched tool result. ${toolResultProblem(resultSnapshot, callSnapshot)}`
           );
+        }
+        if (recordToolCalls) {
+          const failed = resultSnapshot.ok !== true;
+          run = recordKnowledgeRunToolResultV1(
+            run,
+            {
+              callId: callSnapshot.callId,
+              outputDigest: knowledgeRunToolValueDigestV1(
+                failed
+                  ? (resultSnapshot.error ?? { error: 'tool_failed' })
+                  : (resultSnapshot.output ?? null)
+              ),
+              status: failed ? 'error' : 'ok',
+              ...(failed
+                ? {
+                    errorCode:
+                      typeof resultSnapshot.error?.code === 'string' &&
+                      resultSnapshot.error.code.trim()
+                        ? resultSnapshot.error.code
+                        : 'tool_failed',
+                  }
+                : {}),
+            },
+            timestamp(now)
+          );
+          run = await save(persist, run);
+          if (onToolEvent)
+            await onToolEvent({
+              phase: 'result',
+              callId: callSnapshot.callId,
+              tool: callSnapshot.tool,
+              value: resultSnapshot,
+            });
+        }
         toolCalls.push(callSnapshot);
         toolResults.push(resultSnapshot);
         lastToolResult = resultSnapshot;
