@@ -213,6 +213,7 @@ test('lists exactly four read-only tools and keeps caller identity in config', a
     );
     for (const tool of listed.tools) {
       assert.equal(tool.annotations.readOnlyHint, true);
+      assert.equal(tool.inputSchema.additionalProperties, false);
       assert.equal(tool.inputSchema.properties?.agentId, undefined);
       assert.equal(tool.inputSchema.properties?.sessionId, undefined);
     }
@@ -275,6 +276,56 @@ test('lists exactly four read-only tools and keeps caller identity in config', a
     ]);
   } finally {
     await client.close();
+  }
+});
+
+test('core tools reject unknown arguments instead of silently widening scope or range', async () => {
+  const { config, image, root } = await fixture();
+  const { client } = await connected(config);
+  try {
+    const auditBefore = await readdir(config.auditDir).catch(() => []);
+    const getArgs = {
+      imageId: 'support-policy',
+      objectId: image.objects[0].id,
+      stateRoot: image.stateRoot,
+    };
+    const invalid = [
+      [
+        'knolo_search',
+        { query: 'refunds', imageIDs: ['other-image'] },
+        'imageIDs',
+      ],
+      ['knolo_search', { query: 'refunds', limt: 1 }, 'limt'],
+      ['knolo_get', { ...getArgs, startByte: 7 }, 'startByte'],
+      ['knolo_verify', { imageID: 'other-image' }, 'imageID'],
+      ['knolo_status', { imageIds: ['other-image'] }, 'imageIds'],
+    ];
+    for (const [name, args, key] of invalid) {
+      const result = await call(client, name, args);
+      assert.equal(result.isError, true, name + ': ' + key);
+      assert.ok(textOf(result).includes(key), textOf(result));
+    }
+    assert.deepEqual(
+      await readdir(config.auditDir).catch(() => []),
+      auditBefore
+    );
+
+    const valid = [
+      [
+        'knolo_search',
+        { query: 'refunds', imageIds: ['support-policy'], limit: 1 },
+      ],
+      ['knolo_get', { ...getArgs, start: 0, end: 6 }],
+      ['knolo_get', { ...getArgs, start: null, end: null }],
+      ['knolo_verify', { imageId: 'support-policy' }],
+      ['knolo_status', {}],
+    ];
+    for (const [name, args] of valid) {
+      assert.notEqual((await call(client, name, args)).isError, true, name);
+    }
+  } finally {
+    await client.close();
+    await rm(root, { force: true, recursive: true });
   }
 });
 
@@ -486,7 +537,7 @@ test('an unwritable audit directory returns no hits', async () => {
   }
 });
 
-test('audit retention removes the oldest receipt and it no longer verifies', async () => {
+test('audit retention archives the oldest receipt and it still verifies', async () => {
   const { root, config } = await fixture({ maxAuditRecords: 2 });
   const { client, service } = await connected(config);
   const auditDir = path.join(root, 'audit');
@@ -512,10 +563,11 @@ test('audit retention removes the oldest receipt and it no longer verifies', asy
         .map((id) => `${id}.json`)
         .sort()
     );
-    await assert.rejects(
-      () => service.verifyReceipt(receiptIds[0]),
-      (error) => error instanceof KnoloPluginError && error.code === 'NOT_FOUND'
+    const archived = (await readdir(path.join(auditDir, 'archive'))).filter(
+      (name) => name.endsWith('.json')
     );
+    assert.deepEqual(archived, [`${receiptIds[0]}.json`]);
+    await service.verifyReceipt(receiptIds[0]);
     await service.verifyReceipt(receiptIds[2]);
   } finally {
     await client.close();
@@ -692,10 +744,12 @@ test('pinned graphs add read-only KAR and Cortex tools', async () => {
       assert.equal(receipt.caller.sessionId, 'knolo-mcp-test');
       assert.equal(receipt.outcome.status, vector.status);
       assert.equal(receipt.outcome.roots.karRoot, vector.karRoot);
-      assert.equal(
-        receipt.recordDigest,
-        hash(stableJson(withoutDigest(receipt)))
-      );
+      const digestBody = withoutDigest(receipt);
+      delete digestBody.caller;
+      delete digestBody.callerSalt;
+      assert.equal(receipt.recordDigest, hash(stableJson(digestBody)));
+      assert.equal(typeof receipt.callerCommitment, 'string');
+      assert.equal(typeof receipt.callerSalt, 'string');
       assert.equal('plan' in receipt, false);
       await assert.rejects(
         () => service.verifyReceipt(body.receiptId),
@@ -1826,10 +1880,16 @@ test('receipts record hit count, duration, and the startup caller', async () => 
   });
   const other = await connected(second.config);
   try {
-    const search = await call(client, 'knolo_search', {
+    const spoofed = await call(client, 'knolo_search', {
       query: 'enterprise refunds',
       agentId: 'intruder',
       sessionId: 'chat-9',
+    });
+    assert.equal(spoofed.isError, true);
+    assert.match(textOf(spoofed), /agentId/);
+    assert.match(textOf(spoofed), /sessionId/);
+    const search = await call(client, 'knolo_search', {
+      query: 'enterprise refunds',
     });
     assert.notEqual(search.isError, true);
     const receiptId = search.structuredContent.receipts[0].receiptId;
@@ -1848,6 +1908,8 @@ test('receipts record hit count, duration, and the startup caller', async () => 
     delete legacy.hitCount;
     delete legacy.durationMs;
     delete legacy.recordDigest;
+    delete legacy.callerSalt;
+    delete legacy.callerCommitment;
     const recordDigest = digestDomain(
       'openclaw-query-receipt',
       canonicalCbor(legacy)
@@ -2594,6 +2656,11 @@ test('search and status run a configured rebuild hook', async () => {
   config.autoRebuild = { command: process.execPath, args: [script] };
   const { client } = await serveFile(config, root);
   try {
+    const blank = await call(client, 'knolo_search', { query: ' \t\u3000' });
+    assert.equal(blank.isError, true);
+    assert.equal(textOf(blank), 'QUERY_INVALID: query must not be empty.');
+    await assert.rejects(readFile(marker), { code: 'ENOENT' });
+
     const search = await call(client, 'knolo_search', {
       query: 'enterprise refunds',
       limit: 4,

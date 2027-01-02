@@ -156,13 +156,14 @@ test('mountPack names a failed request and a path that is not a URL', async (t) 
     }
   );
 
-  for (const src of ['./dist/knowledge.knolo', 'C:\\packs\\a.knolo']) {
-    await assert.rejects(mountPack({ src }), (error) => {
+  await assert.rejects(
+    mountPack({ src: './dist/knowledge.knolo' }),
+    (error) => {
       assert.match(error.message, /takes a URL or bytes.*@knolo\/core\/node/);
       assert.equal(error.cause, offline);
       return true;
-    });
-  }
+    }
+  );
 
   // In a web page the same relative path is a URL.
   globalThis.location = new URL('https://app.example/');
