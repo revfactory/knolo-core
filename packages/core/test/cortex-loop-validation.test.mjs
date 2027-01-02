@@ -124,7 +124,7 @@ test('createCortexSession reports a missing input', async () => {
       (err) =>
         err instanceof CortexError &&
         err.code === 'CORTEX_POLICY_INVALID' &&
-        err.path === 'input'
+        /must be a plain object/.test(err.message)
     );
   }
 });
