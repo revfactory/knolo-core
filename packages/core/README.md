@@ -4,7 +4,7 @@ Agents use `@knolo/core` to pack, mount, and verify knowledge they share.
 The image is a portable file. The pin is its digest. A receipt is an
 integrity check. It does not mean a claim is proven.
 
-**Package `6.2.7`.** The Version 4 contract remains the pack surface: v4
+**Package `6.2.8`.** The Version 4 contract remains the pack surface: v4
 packs, analyzer profiles, deterministic retrieval plans, verifiable receipts,
 evidence spans, and TrustBench conformance. `6.2.1` adds optional `textQuery`
 plans. A plan with `textQuery` matches whole words. An EQL `SEARCH` plan
@@ -13,7 +13,7 @@ order. `6.2.2` adds the direct exchange and capsule helpers used by
 `@knolo/exchange`. `6.2.3` adds the optional `@knolo/core/kite` entry. The
 root entry does not load it. `6.2.4` publishes `checkKnowledgePublishV5` and
 `verifyKnoloReceiptBundleV1`. `6.2.5` caps V5 CBOR array and map nesting at
-32 in the TypeScript reader. `6.2.6` stamps the lease recovery, CBOR bigint bounds, KITE date and certificate checks, merge view keys, analyzer profile checks, and the file URL mount. `6.2.7` stamps the `data:` mount block and the encoded NUL file URL reject. npm `latest` is `6.2.7`.
+32 in the TypeScript reader. `6.2.6` stamps the lease recovery, CBOR bigint bounds, KITE date and certificate checks, merge view keys, analyzer profile checks, and the file URL mount. `6.2.7` stamps the `data:` mount block and the encoded NUL file URL reject. `6.2.8` stamps the product fixes that landed after 21 December. npm `latest` is `6.2.8`.
 
 `@knolo/core` is the **deterministic retrieval engine and pack runtime** behind Knolo.
 
@@ -74,31 +74,51 @@ A composition record cites images, packs, KAR sidecars, Domain Packs, bounded
 excerpts, and nested records. It does not change `stateRoot` or `KARRoot`, and
 the root `@knolo/core` entry does not load it. Attestation checks recompute
 `compositionRoot`. A nested record uses its own host image. Excerpt checks use
-the excerpt bytes. `@knolo/cli` depends on this package at `^6.2.0`.
+the excerpt bytes. `@knolo/cli` depends on this package at `^6.2.3`.
 
 Knolo Cortex is a separate entry, `@knolo/core/cortex`. It runs a bounded evidence loop and returns a trace. The host injects any model. `verifyCortexAnswer` checks the trace against the image. It does not mean the answer is true. This is not the memory overlay below. That overlay remains `createCortex` on the root export.
 
+Pack documents you already have. Migration from a V4 pack is a separate
+path: [Migrate a V4 pack to V5](../../docs/guides/v4-to-v5-migration.md).
+The first-run guide is
+[First 5 minutes](../../docs/guides/first-five-minutes.md). A receipt
+confirms that the bytes and the plan match. It is not a truth verdict.
+
 ```ts
 import {
-  migrateV4ToV5,
-  mountKnowledgeImageV5,
+  createKnowledgeImageV5,
+  queryKnowledgeImageV5,
   verifyKnowledgeImageV5,
+  verifyKnowledgeQueryResultV5,
 } from '@knolo/core';
 
-const { image, receipt } = await migrateV4ToV5(v4Bytes);
-const verification = verifyKnowledgeImageV5(image);
-const mounted = mountKnowledgeImageV5(image);
-console.log(
-  verification.stateRoot,
-  receipt.objectMappings.length,
-  mounted.objects.length
+const image = createKnowledgeImageV5({
+  actor: 'local',
+  objects: [
+    {
+      kind: 'chunk',
+      bytes: new TextEncoder().encode(
+        'Annual enterprise refunds are available within 30 days.'
+      ),
+      meta: { source: 'refunds.md' },
+    },
+  ],
+});
+const verification = verifyKnowledgeImageV5(image.bytes);
+const result = queryKnowledgeImageV5(
+  image.bytes,
+  'FROM chunk SEARCH "refunds" LIMIT 5'
 );
+verifyKnowledgeQueryResultV5(image.bytes, result);
+console.log(verification.stateRoot, result.hits.length, result.resultRoot);
 ```
 
 `checkKnowledgePublishV5(image, { license })` accepts grouped SPDX expressions
 such as `(MIT OR Apache-2.0) AND BSD-3-Clause`. The report preserves the
-parentheses: removing them can change the license terms. The check validates
-expression structure, not membership in the SPDX license list.
+parentheses because removing them can change the license terms. The `+` suffix
+means “or later” and can appear once directly after a license ID, as in
+`GPL-2.0+`. It cannot follow a `LicenseRef-` reference or a `WITH` exception.
+The check validates expression structure without consulting the SPDX license list.
 
 Single-writer transactions with detached snapshot readers are available through
 `KnowledgeImageStoreV5`:
