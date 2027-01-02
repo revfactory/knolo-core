@@ -54,7 +54,12 @@ async function setup(t, pin) {
     config,
     JSON.stringify({ agentId: 'copilot-cli', auditDir, mounts: [mount] })
   );
-  return { root, config, receipts: () => readdir(auditDir) };
+  // The server also keeps its journal in this directory.
+  const receipts = async () =>
+    (await readdir(auditDir)).filter((name) =>
+      /^qr_[a-f0-9]{24}\.json$/.test(name)
+    );
+  return { root, config, receipts };
 }
 
 /** Sends the requests to the workspace server, waits for every answer, and stops it. */
@@ -135,7 +140,7 @@ async function scriptedModel(t) {
 test('the sample config names the tools that the server has', async (t) => {
   const { type, command, args, tools } = sample.mcpServers.knolo;
   assert.deepEqual([type, command], ['local', 'npx']);
-  assert.deepEqual(args.slice(0, 3), ['-y', '@knolo/mcp@0.2.6', '--config']);
+  assert.deepEqual(args.slice(0, 3), ['-y', '@knolo/mcp@0.2.7', '--config']);
   assert.ok(path.posix.isAbsolute(args[3]), 'the config path is absolute');
 
   const { config, receipts } = await setup(t);

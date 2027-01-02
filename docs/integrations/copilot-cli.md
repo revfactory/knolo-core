@@ -11,7 +11,7 @@ Add the entry with one command:
 ```bash
 copilot mcp add knolo \
   --tools knolo_search,knolo_get,knolo_verify,knolo_status \
-  -- npx -y @knolo/mcp@0.2.6 --config /absolute/knolo-mcp.json
+  -- npx -y @knolo/mcp@0.2.7 --config /absolute/knolo-mcp.json
 ```
 
 or put it into `~/.copilot/mcp-config.json` (on Windows:
@@ -25,7 +25,7 @@ or put it into `~/.copilot/mcp-config.json` (on Windows:
       "command": "npx",
       "args": [
         "-y",
-        "@knolo/mcp@0.2.6",
+        "@knolo/mcp@0.2.7",
         "--config",
         "/absolute/knolo-mcp.json"
       ],
@@ -37,7 +37,7 @@ or put it into `~/.copilot/mcp-config.json` (on Windows:
 
 Replace `/absolute/knolo-mcp.json` with the absolute path of a Knolo MCP
 config that points at a pinned local Knowledge Image. `npx` and Node 20+ must
-be on the `PATH` Copilot uses. `@knolo/mcp@0.2.6` is the npm release. The
+be on the `PATH` Copilot uses. `@knolo/mcp@0.2.7` is the npm release. The
 server does not listen on a port. There is no remote URL.
 
 To share the entry with a team, put it into `.mcp.json` or `.github/mcp.json`

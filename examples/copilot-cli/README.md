@@ -18,7 +18,7 @@ path is `%USERPROFILE%\.copilot\mcp-config.json`. The sample is
       "command": "npx",
       "args": [
         "-y",
-        "@knolo/mcp@0.2.6",
+        "@knolo/mcp@0.2.7",
         "--config",
         "/absolute/knolo-mcp.json"
       ],
@@ -33,7 +33,7 @@ This command writes the same entry:
 ```bash
 copilot mcp add knolo \
   --tools knolo_search,knolo_get,knolo_verify,knolo_status \
-  -- npx -y @knolo/mcp@0.2.6 --config /absolute/knolo-mcp.json
+  -- npx -y @knolo/mcp@0.2.7 --config /absolute/knolo-mcp.json
 ```
 
 Replace `/absolute/knolo-mcp.json` with the absolute path of your Knolo MCP
