@@ -9,6 +9,7 @@ import {
   COMPOSITION_MAX_ALIAS_LENGTH,
   COMPOSITION_MAX_PATH_LENGTH,
 } from './constants.js';
+import { hasBuiltInSlot } from '../utils/builtin_slots.js';
 import { CompositionError, type CompositionCode } from './errors.js';
 
 const DIGEST_PATTERN = /^sha256-[0-9a-f]{64}$/;
@@ -17,29 +18,50 @@ const MAX_EXACT_KEYS = 10_000;
 const MAX_BASE64_LENGTH = 64 * 1024 * 1024;
 const BASE64_ENCODE_CHUNK = 8192;
 
+const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:/;
+
 const OBJ_GET_PROTOTYPE_OF = Object.getPrototypeOf;
 const OBJ_KEYS = Object.keys;
 const OBJ_TO_STRING = Object.prototype.toString;
+const HAS_OWN = Object.prototype.hasOwnProperty;
 const ARRAY_IS_ARRAY = Array.isArray;
 const REFLECT_APPLY = Reflect.apply;
-const DATE_GET_TIME = Date.prototype.getTime;
-const MAP_HAS = Map.prototype.has;
-const SET_HAS = Set.prototype.has;
-const WEAK_MAP_HAS = WeakMap.prototype.has;
 const WEAK_SET_HAS = WeakSet.prototype.has;
-const STRING_VALUE_OF = String.prototype.valueOf;
-const NUMBER_VALUE_OF = Number.prototype.valueOf;
-const BOOLEAN_VALUE_OF = Boolean.prototype.valueOf;
-const SYMBOL_VALUE_OF = Symbol.prototype.valueOf;
-const BIGINT_VALUE_OF = BigInt.prototype.valueOf;
-const REGEXP_SOURCE = Object.getOwnPropertyDescriptor(
-  RegExp.prototype,
-  'source'
-)?.get;
-const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
-  ArrayBuffer.prototype,
-  'byteLength'
-)?.get;
+const WEAK_SET_ADD = WeakSet.prototype.add;
+const CLEARED_WEB_SLOTS = new WeakSet<object>();
+
+type NodeUtilTypesSubset = {
+  isNativeError?: (value: unknown) => boolean;
+  isArgumentsObject?: (value: unknown) => boolean;
+  isModuleNamespaceObject?: (value: unknown) => boolean;
+  isGeneratorObject?: (value: unknown) => boolean;
+  isExternal?: (value: unknown) => boolean;
+};
+
+const NODE_UTIL_TYPES: NodeUtilTypesSubset | undefined = (() => {
+  try {
+    const proc = (
+      globalThis as {
+        process?: {
+          getBuiltinModule?: (id: string) => NodeUtilTypesSubset | undefined;
+        };
+      }
+    ).process;
+    return proc?.getBuiltinModule?.('node:util/types');
+  } catch {
+    return undefined;
+  }
+})();
+
+const URL_HREF =
+  typeof URL === 'function'
+    ? Object.getOwnPropertyDescriptor(URL.prototype, 'href')?.get
+    : undefined;
+const URL_SEARCH_PARAMS_HAS =
+  typeof URLSearchParams === 'function'
+    ? URLSearchParams.prototype.has
+    : undefined;
+
 const ARRAY_BUFFER_DETACHED = Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype,
   'detached'
@@ -66,99 +88,60 @@ const TYPED_ARRAY_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
   TYPED_ARRAY_PROTO,
   'byteLength'
 )?.get;
-const DATA_VIEW_BUFFER = Object.getOwnPropertyDescriptor(
-  DataView.prototype,
-  'buffer'
-)?.get;
-const WEAK_PROBE: object = {};
 
-function hasBuiltinBrand(value: object): boolean {
-  try {
-    REFLECT_APPLY(DATE_GET_TIME, value, []);
-    return true;
-  } catch {
-    // not a Date
+function hasWebBuiltinSlot(value: object): boolean {
+  if (!URL_HREF && !URL_SEARCH_PARAMS_HAS) return false;
+  if (WEAK_SET_HAS.call(CLEARED_WEB_SLOTS, value)) return false;
+  const limit = Object.getOwnPropertyDescriptor(Error, 'stackTraceLimit');
+  const target = Error as { stackTraceLimit?: unknown };
+  const restore = Boolean(limit?.writable);
+  if (restore) {
+    target.stackTraceLimit = 0;
   }
   try {
-    REFLECT_APPLY(MAP_HAS, value, [undefined]);
-    return true;
-  } catch {
-    // not a Map
-  }
-  try {
-    REFLECT_APPLY(SET_HAS, value, [undefined]);
-    return true;
-  } catch {
-    // not a Set
-  }
-  try {
-    REFLECT_APPLY(WEAK_MAP_HAS, value, [WEAK_PROBE]);
-    return true;
-  } catch {
-    // not a WeakMap
-  }
-  try {
-    REFLECT_APPLY(WEAK_SET_HAS, value, [WEAK_PROBE]);
-    return true;
-  } catch {
-    // not a WeakSet
-  }
-  if (REGEXP_SOURCE) {
-    try {
-      REFLECT_APPLY(REGEXP_SOURCE, value, []);
-      return true;
-    } catch {
-      // not a RegExp
-    }
-  }
-  if (ARRAY_BUFFER_BYTE_LENGTH) {
-    try {
-      REFLECT_APPLY(ARRAY_BUFFER_BYTE_LENGTH, value, []);
-      return true;
-    } catch {
-      // not an ArrayBuffer
-    }
-  }
-  if (SHARED_ARRAY_BUFFER_BYTE_LENGTH) {
-    try {
-      REFLECT_APPLY(SHARED_ARRAY_BUFFER_BYTE_LENGTH, value, []);
-      return true;
-    } catch {
-      // not a SharedArrayBuffer
-    }
-  }
-  if (TYPED_ARRAY_TO_STRING_TAG) {
-    try {
-      if (REFLECT_APPLY(TYPED_ARRAY_TO_STRING_TAG, value, []) !== undefined) {
+    if (URL_HREF) {
+      try {
+        REFLECT_APPLY(URL_HREF, value, []);
         return true;
+      } catch {
+        // not a URL
       }
-    } catch {
-      // not a TypedArray
+    }
+    if (URL_SEARCH_PARAMS_HAS) {
+      try {
+        REFLECT_APPLY(URL_SEARCH_PARAMS_HAS, value, ['']);
+        return true;
+      } catch {
+        // not a URLSearchParams
+      }
+    }
+  } finally {
+    if (restore) {
+      target.stackTraceLimit = limit?.value;
     }
   }
-  if (DATA_VIEW_BUFFER) {
-    try {
-      REFLECT_APPLY(DATA_VIEW_BUFFER, value, []);
-      return true;
-    } catch {
-      // not a DataView
-    }
-  }
-  for (const fn of [
-    STRING_VALUE_OF,
-    NUMBER_VALUE_OF,
-    BOOLEAN_VALUE_OF,
-    SYMBOL_VALUE_OF,
-    BIGINT_VALUE_OF,
-  ]) {
-    try {
-      REFLECT_APPLY(fn, value, []);
-      return true;
-    } catch {
-      // not this boxed primitive
-    }
-  }
+  WEAK_SET_ADD.call(CLEARED_WEB_SLOTS, value);
+  return false;
+}
+
+function hasBuiltinBrand(value: object, proto: object | null): boolean {
+  if (ArrayBuffer.isView(value)) return true;
+  if (NODE_UTIL_TYPES?.isNativeError?.(value)) return true;
+  if (NODE_UTIL_TYPES?.isArgumentsObject?.(value)) return true;
+  if (NODE_UTIL_TYPES?.isModuleNamespaceObject?.(value)) return true;
+  if (NODE_UTIL_TYPES?.isGeneratorObject?.(value)) return true;
+  if (NODE_UTIL_TYPES?.isExternal?.(value)) return true;
   if (value instanceof Error) return true;
+  if (REFLECT_APPLY(HAS_OWN, value, [Symbol.toStringTag])) return true;
+  if (proto !== null && REFLECT_APPLY(HAS_OWN, proto, [Symbol.toStringTag])) {
+    return true;
+  }
+  if (Symbol.toStringTag in value) return true;
+  if (REFLECT_APPLY(OBJ_TO_STRING, value, []) !== '[object Object]') {
+    return true;
+  }
+  if (hasBuiltInSlot(value)) return true;
+  if (hasWebBuiltinSlot(value)) return true;
   return false;
 }
 
@@ -200,10 +183,22 @@ function snapshotUint8Array(value: unknown): Uint8Array | null {
   try {
     const tag = REFLECT_APPLY(TYPED_ARRAY_TO_STRING_TAG, value, []);
     if (tag !== 'Uint8Array') return null;
-    const buffer = REFLECT_APPLY(TYPED_ARRAY_BUFFER, value, []) as ArrayBufferLike;
+    const buffer = REFLECT_APPLY(
+      TYPED_ARRAY_BUFFER,
+      value,
+      []
+    ) as ArrayBufferLike;
     if (isDetachedArrayBuffer(buffer)) return null;
-    const byteOffset = REFLECT_APPLY(TYPED_ARRAY_BYTE_OFFSET, value, []) as number;
-    const byteLength = REFLECT_APPLY(TYPED_ARRAY_BYTE_LENGTH, value, []) as number;
+    const byteOffset = REFLECT_APPLY(
+      TYPED_ARRAY_BYTE_OFFSET,
+      value,
+      []
+    ) as number;
+    const byteLength = REFLECT_APPLY(
+      TYPED_ARRAY_BYTE_LENGTH,
+      value,
+      []
+    ) as number;
     const view = new Uint8Array(buffer, byteOffset, byteLength);
     const copy = new Uint8Array(byteLength);
     copy.set(view);
@@ -225,15 +220,11 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
     if (ARRAY_IS_ARRAY(value)) return false;
     const proto = OBJ_GET_PROTOTYPE_OF(value);
     if (proto !== Object.prototype && proto !== null) {
-      // Allow cross-realm plain objects whose prototype chain terminates at null
-      // and whose intrinsic toString tag is [object Object].
+      // Allow cross-realm plain objects whose prototype chain terminates at null.
       const grandProto = OBJ_GET_PROTOTYPE_OF(proto);
       if (grandProto !== null) return false;
-      if (REFLECT_APPLY(OBJ_TO_STRING, value, []) !== '[object Object]') {
-        return false;
-      }
     }
-    if (hasBuiltinBrand(value)) return false;
+    if (hasBuiltinBrand(value, proto)) return false;
     return true;
   } catch {
     return false;
@@ -258,7 +249,11 @@ export function requireDigest(
 export function fileSha256(bytes: Uint8Array): Digest {
   const safe = snapshotUint8Array(bytes);
   if (!safe) {
-    throw new CompositionError('COMPOSITION_INVALID', 'bytes must be a live Uint8Array.', 'bytes');
+    throw new CompositionError(
+      'COMPOSITION_INVALID',
+      'bytes must be a live Uint8Array.',
+      'bytes'
+    );
   }
   return `sha256-${sha256Hex(safe)}`;
 }
@@ -280,10 +275,18 @@ export function exactKeys(
   try {
     keys = OBJ_KEYS(value);
   } catch {
-    throw new CompositionError(code, `${path} keys could not be enumerated.`, path);
+    throw new CompositionError(
+      code,
+      `${path} keys could not be enumerated.`,
+      path
+    );
   }
   if (keys.length > MAX_EXACT_KEYS) {
-    throw new CompositionError(code, `${path} exceeds maximum key count.`, path);
+    throw new CompositionError(
+      code,
+      `${path} exceeds maximum key count.`,
+      path
+    );
   }
   const allowedSet = new Set<string>();
   for (let i = 0; i < allowed.length; i += 1) {
@@ -292,7 +295,11 @@ export function exactKeys(
   for (let i = 0; i < keys.length; i += 1) {
     const key = keys[i];
     if (!allowedSet.has(key)) {
-      throw new CompositionError(code, `${path} has unexpected field ${key}.`, path);
+      throw new CompositionError(
+        code,
+        `${path} has unexpected field ${key}.`,
+        path
+      );
     }
   }
 }
@@ -301,11 +308,7 @@ export function validToken(
   value: unknown,
   max = COMPOSITION_MAX_ALIAS_LENGTH
 ): value is string {
-  if (
-    typeof max !== 'number' ||
-    !Number.isInteger(max) ||
-    max < 1
-  ) {
+  if (typeof max !== 'number' || !Number.isInteger(max) || max < 1) {
     return false;
   }
   if (typeof value !== 'string' || value.length === 0 || value.length > max) {
@@ -342,7 +345,12 @@ export function validRelativePath(value: unknown): value is string {
   ) {
     return false;
   }
-  if (value.startsWith('/') || value.includes('\\') || value.includes('\0')) {
+  if (
+    value.startsWith('/') ||
+    value.includes('\\') ||
+    value.includes('\0') ||
+    WINDOWS_DRIVE_PREFIX.test(value)
+  ) {
     return false;
   }
   for (let index = 0; index < value.length; index += 1) {
@@ -350,19 +358,29 @@ export function validRelativePath(value: unknown): value is string {
     if (code < 0x20 || code === 0x7f) return false;
   }
   const parts = value.split('/');
-  return parts.every((part) => part.length > 0 && part !== '.' && part !== '..');
+  return parts.every(
+    (part) => part.length > 0 && part !== '.' && part !== '..'
+  );
 }
 
 export function asBytes(value: unknown, path: string): Uint8Array {
   const safe = snapshotUint8Array(value);
   if (safe) return safe;
-  throw new CompositionError('COMPOSITION_INVALID', `${path} must be bytes.`, path);
+  throw new CompositionError(
+    'COMPOSITION_INVALID',
+    `${path} must be bytes.`,
+    path
+  );
 }
 
 export function copyBuffer(bytes: Uint8Array): ArrayBuffer {
   const safe = snapshotUint8Array(bytes);
   if (!safe) {
-    throw new CompositionError('COMPOSITION_INVALID', 'bytes must be a live Uint8Array.', 'bytes');
+    throw new CompositionError(
+      'COMPOSITION_INVALID',
+      'bytes must be a live Uint8Array.',
+      'bytes'
+    );
   }
   return safe.buffer as ArrayBuffer;
 }
@@ -370,7 +388,11 @@ export function copyBuffer(bytes: Uint8Array): ArrayBuffer {
 export function encodeBase64(bytes: Uint8Array): string {
   const safe = snapshotUint8Array(bytes);
   if (!safe) {
-    throw new CompositionError('COMPOSITION_INVALID', 'bytes must be a live Uint8Array.', 'bytes');
+    throw new CompositionError(
+      'COMPOSITION_INVALID',
+      'bytes must be a live Uint8Array.',
+      'bytes'
+    );
   }
   const chunks: string[] = [];
   for (let offset = 0; offset < safe.length; offset += BASE64_ENCODE_CHUNK) {
@@ -389,13 +411,21 @@ export function decodeBase64(value: unknown, path: string): Uint8Array {
     value.length % 4 !== 0 ||
     !BASE64_PATTERN.test(value)
   ) {
-    throw new CompositionError('ATTESTATION_INVALID', `${path} must be base64.`, path);
+    throw new CompositionError(
+      'ATTESTATION_INVALID',
+      `${path} must be base64.`,
+      path
+    );
   }
   let binary: string;
   try {
     binary = atob(value);
   } catch {
-    throw new CompositionError('ATTESTATION_INVALID', `${path} must be base64.`, path);
+    throw new CompositionError(
+      'ATTESTATION_INVALID',
+      `${path} must be base64.`,
+      path
+    );
   }
   const out = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
@@ -403,7 +433,11 @@ export function decodeBase64(value: unknown, path: string): Uint8Array {
   }
   // Reject non-canonical trailing pad bits (e.g. "AB==" when canonical is "AA==").
   if (encodeBase64(out) !== value) {
-    throw new CompositionError('ATTESTATION_INVALID', `${path} must be canonical base64.`, path);
+    throw new CompositionError(
+      'ATTESTATION_INVALID',
+      `${path} must be canonical base64.`,
+      path
+    );
   }
   return out;
 }

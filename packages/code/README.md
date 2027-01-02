@@ -10,9 +10,9 @@ Node.js 20 or newer must be on `PATH`.
 grok plugin install HiveForensics-AI/knolo-core#plugins/knolo-code --trust
 ```
 
-That command installs the skill and the `knolo-code` MCP server. The server runs `npx -y @knolo/code@0.1.2 mcp`. The first start downloads this package. If the server is marked failed, set `MCP_TIMEOUT=120000` and reload MCP servers.
+That command installs the skill and the `knolo-code` MCP server. The server runs `npx -y @knolo/code@0.1.3 mcp`. The first start downloads this package. If the server is marked failed, set `MCP_TIMEOUT=120000` and reload MCP servers.
 
-`@knolo/code@0.1.2` is published on npm as `latest`. A machine without this repository loads it with `npx -y @knolo/code@0.1.2 mcp`. The registry check is in [the code image doc](../../docs/code/README.md).
+`@knolo/code@0.1.3` is published on npm as `latest`. A machine without this repository loads it with `npx -y @knolo/code@0.1.3 mcp`. The registry check is in [the code image doc](../../docs/code/README.md).
 
 In the Plugins UI, add the marketplace `HiveForensics-AI/knolo-core`, install `knolo-code`, and trust it when asked.
 
@@ -29,6 +29,13 @@ Each tool returns compact JSON: chunk text, path, line range, kind, id, `tokenEs
 | `code_image_structure` | Signatures, exports, and type names for one file or symbol |
 | `code_image_query`     | Up to `topK` chunks, default 5, with a `receipt-v1`        |
 | `code_image_expand`    | One chunk, or a UTF-8 byte range inside it                 |
+
+For Python packages, `code_image_structure` shows `__all__: list[str] = ["Client"]`
+as `__all__ = ["Client"]`. Single-line annotations can include nested types
+such as `Final[list[str]]`. Use `code_image_expand` to read the annotation and
+comments. The outline also shows explicit empty lists and tuples, and one-line
+tuples without parentheses such as `__all__ = "run",`. A string without the
+comma is not a tuple.
 
 `code_image_query` calls `queryWithReceipt` with query expansion off, graph expansion off, and semantic off, then `verifyReceipt`. Structure and expand receipts are `code-image-block-v1`: `packDigest` plus the block source digest. A pin mismatch or a failed receipt returns `ok: false` and no chunk text.
 
@@ -65,6 +72,18 @@ npx knolo-code expand --root . 'chunk/routes.ts#L10-L12/function/addRouteHandler
 
 Call `code_image_structure` first. Call `code_image_expand` only for an id you need in full.
 
+## Python type aliases
+
+Use `knolo-code query --type export DeliveryWindow` to find a declaration
+such as `DeliveryWindow: TypeAlias = tuple[int, int]`. The outline keeps
+the name and annotation, or the header of a statement such as
+`type Parcel[T] = tuple[T, int]`. Expand the hit to read the full definition.
+
+The scanner recognizes module-level aliases with single-line headers and
+ASCII names. It matches `TypeAlias`, `typing.TypeAlias` and
+`typing_extensions.TypeAlias` by spelling. It skips ordinary assignments
+and lines with semicolon separators. It never evaluates the type.
+
 ## Fixture savings
 
 `examples/sample` is four TypeScript files: `types.ts`, `store.ts`, `routes.ts`, and `handler.ts`. The package test builds that tree, reads the structure of `routes.ts`, and queries `addRouteHandler`.
@@ -73,4 +92,4 @@ On the checked fixture, `code-image-tokens-v1` counts 31 tokens for the `routes.
 
 The published tarball `code-0.1.0.tgz` (shasum `1d567732217cc871381156f786a3755a3d63e005`) produced the same two ratios on 2026-11-02: 31 of 275 tokens, and 1,166 returned bytes against 8,612 source bytes. That run is recorded in [the code image doc](../../docs/code/README.md).
 
-The chunkers are `typescript-sourcefile/<typescript version>` and `python-scan-v1`. The scanner reads `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, and `.py`. JavaScript and TypeScript use the TypeScript parser. Structure signatures keep class headers, member signatures, and function signatures, and they drop implementation bodies. Python keeps `class` and `def` blocks, including decorator lines directly above the header. A blank line inside a class does not end the class. Files over 256 KiB, files with more than 200 chunks, and workspaces with more than 10,000 documents fail the build instead of dropping text.
+The chunkers are `typescript-sourcefile/<typescript version>` and `python-scan-v1`. The scanner reads `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, and `.py`. JavaScript and TypeScript use the TypeScript parser. Structure signatures keep class headers, member signatures, and function signatures, and they drop implementation bodies. Python keeps `class` and `def` blocks, including decorator lines directly above the header. A blank line inside a class does not end the class. A top-level Python `__all__` list or tuple of quoted ASCII identifiers produces an `export` chunk. Its outline lists the names, and expansion returns the original assignment. The scanner does not evaluate expressions or follow imports. Files over 256 KiB, files with more than 200 chunks, and workspaces with more than 10,000 documents fail the build instead of dropping text.

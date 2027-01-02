@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createKnowledgeImageV5, type KnowledgePolicyV1 } from '@knolo/core';
 import { SCOPE_NAMES, type BoxConfig, type BoxScopeName } from './config.js';
+import { storedBoxPath } from './paths.js';
 import { withBuildLock } from './build-lock.js';
 import {
   collectCorpora,
@@ -205,6 +206,7 @@ export type BoxVerifyReport = {
   ok: boolean;
   strict: boolean;
   scopes: BoxVerifyScope[];
+  staleScopes?: BoxScopeName[];
   reason?: string;
 };
 
@@ -279,10 +281,11 @@ export async function verifyBox(
       ok: false,
       strict,
       scopes,
+      staleScopes: stale,
       reason: `Sources changed since the last build: ${stale.join(', ')}.`,
     };
   }
-  return { ok: true, strict, scopes };
+  return { ok: true, strict, scopes, staleScopes: stale };
 }
 
 export async function ensureFresh(
@@ -381,7 +384,7 @@ export function mcpConfig(
         builtAt: pin.builtAt,
         sourceDigest: pin.sourceDigest,
         sourceRoots: config.scopes[name].roots.map((root) =>
-          path.resolve(root)
+          storedBoxPath(root)
         ),
       },
     ];
@@ -451,8 +454,15 @@ async function publishArtifacts(artifacts: StagedArtifact[]): Promise<void> {
   try {
     for (const artifact of artifacts) {
       if (artifact.remove || artifact.data === undefined) continue;
-      await writeFile(artifact.temp, artifact.data, { mode: artifact.mode });
+      // A stale or substituted staging path must never be truncated or
+      // followed. Exclusive creation also prevents hard-link writes.
+      const handle = await open(artifact.temp, 'wx', artifact.mode);
       written.push(artifact.temp);
+      try {
+        await handle.writeFile(artifact.data);
+      } finally {
+        await handle.close();
+      }
     }
   } catch (error) {
     await discardTemps(written);
@@ -619,10 +629,7 @@ function autoRebuildPath(output: string): string {
 async function readAutoRebuild(output: string): Promise<BoxAutoRebuild | null> {
   try {
     const parsed = JSON.parse(
-      (await readFile(autoRebuildPath(output), 'utf8')).replace(
-        /^\uFEFF/,
-        ''
-      )
+      (await readFile(autoRebuildPath(output), 'utf8')).replace(/^\uFEFF/, '')
     ) as StoredAutoRebuild;
     if (
       !parsed ||

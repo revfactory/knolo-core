@@ -10,6 +10,12 @@ Caller identity is an argument of `search`, `get`, `verify`, `status`, and
 `readAuthorizedMount`. The host must supply that identity from its own
 configuration or attestation. Tool arguments are not a caller.
 
+`verify(imageId, caller)` returns `policyRoot` alongside `stateRoot` and
+`commitDigest` for each verified image. Hosts can compare this root with
+`knowledgePolicyRootV5(expectedPolicy)` without exposing the rules or the
+policy file path. A changed policy that no longer matches the image fails
+verification with `IMAGE_INVALID`.
+
 `readAuthorizedMount` returns the mounted image after the caller is allowed
 and the mount principal may query `chunk` objects. Deny wins, then allow,
 then the policy default. `writeEvidenceReceipt` appends
@@ -47,4 +53,4 @@ its config has an empty `kite` object. The caller argument is the same
 host-supplied identity. A verdict describes the contract, not real-world
 truth. `BOUND_EXCEEDED` returns no certificate.
 A clean install resolves that range to the published 0.1.0 package, because
-`0.2.4` does not satisfy it. This tree stamps `@knolo/tools@0.2.4`. `@knolo/tools@0.2.3` stays published. `@knolo/tools@0.2.1` has no KITE evaluate or verify tools.
+`0.2.5` does not satisfy it. This tree stamps `@knolo/tools@0.2.5`. `@knolo/tools@0.2.3` stays published. `@knolo/tools@0.2.1` has no KITE evaluate or verify tools.

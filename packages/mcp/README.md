@@ -62,14 +62,15 @@ A config file that cannot be read fails that call. `agentId`, `sessionId`, and
 that same startup `agentId`.
 
 An optional top-level `autoRebuild` object, `{ "command", "args" }`, runs a
-local command without a shell before `knolo_search` and `knolo_status`. A run
-is killed after `timeoutMs`, default 60000 and at most 600000, together with
+local command without a shell before `knolo_search` and `knolo_status`.
+A whitespace-only search returns `QUERY_INVALID` before the command runs.
+A run is killed after `timeoutMs`, default 60000 and at most 600000, together with
 the processes it started. A spawn error, a nonzero exit, or a timeout does not
 fail the call. The installed files are then checked against their pins as
 above.
 
-npm `latest` is `@knolo/mcp@0.2.5`. This tree sets `server.json` and the MCP
-server version to `0.2.5`. `@knolo/mcp@0.2.3` has no KITE evaluate or verify tools. The published `0.2.1` tarball still reports
+npm `latest` is `@knolo/mcp@0.2.7`. This tree sets `server.json` and the MCP
+server version to `0.2.7`. `@knolo/mcp@0.2.3` has no KITE evaluate or verify tools. The published `0.2.1` tarball still reports
 `0.2.0` in those two fields. A mount without a `kar` block exposes
 the four tools above. A mount with a `kar` block also exposes
 `knolo_kar_evaluate`, `knolo_kar_verify`, and `knolo_cortex_verify`. The
@@ -99,12 +100,12 @@ server. The
 stateful stdio client, registers it on a Toolkit, and runs one search
 and one verify. The client is closed at the end. The
 [Vercel AI SDK example](../../docs/integrations/ai-sdk.md) calls the same
-service through `@knolo/ai-sdk`. `@knolo/ai-sdk@0.1.2` is published. The
+service through `@knolo/ai-sdk`. `@knolo/ai-sdk@0.1.3` is published. The
 [Mastra example](../../docs/integrations/mastra.md) calls the same service
-through `@knolo/mastra`. `@knolo/mastra@0.1.2` is published. The
+through `@knolo/mastra`. `@knolo/mastra@0.1.3` is published. The
 [OpenAI Agents native tools](../../docs/integrations/openai-agents.md) call
 the same service through `@knolo/openai-agents`.
-`@knolo/openai-agents@0.1.2` is published. The
+`@knolo/openai-agents@0.1.3` is published. The
 [Anthropic Agent Skill](../../docs/integrations/anthropic-skills.md) registers
 this server from a Claude Code plugin.
 
@@ -121,17 +122,19 @@ note is [Docker](../../docs/integrations/docker.md).
 The Glama catalog check uses the pinned demo in
 [`examples/glama`](../../examples/glama/README.md). Its start command is
 `node examples/glama/start.mjs`. A start with no config still fails closed.
-The demo server does not listen on a port.
+The demo server does not listen on a port. The live listing is
+[Knolo on Glama](https://glama.ai/mcp/servers/HiveForensics-AI/knolo-core).
 
 [Goose](../../docs/integrations/goose.md) launches this server as a stdio
 extension. The draft is
 [`listings/goose/extension.yaml`](listings/goose/extension.yaml). Goose does
-not receive a URL. The server does not listen on a port. Submitting the
-extension is a separate pull request.
+not receive a URL. The server does not listen on a port. Goose no longer
+accepts new third-party directory entries. Publish the server to the
+official MCP Registry.
 
 The [awesome-mcp-servers](listings/awesome-mcp-servers.md) line belongs under
 Knowledge & Memory. It names this package as a local TypeScript server and
-pins `@knolo/mcp@0.2.5`. There is no badge, because Knolo is not listed there
+pins `@knolo/mcp@0.2.7`. There is no badge, because Knolo is not listed there
 yet. Submitting the line is a separate pull request.
 
 Smithery, Glama, PulseMCP, and mcp.so drafts are in
@@ -297,8 +300,13 @@ keeps. Each is a positive integer. A value above its maximum is
 | `maxExcerptBytes` | `1600`                | `65536`               | UTF-8 bytes of one search excerpt or one `get` |
 | `maxQueryBytes`   | `4096`                | `16384`               | UTF-8 bytes of one `knolo_search` query        |
 | `maxImageBytes`   | `262144000` (250 MiB) | `536870912` (512 MiB) | Size of each mounted image file                |
-| `maxAuditRecords` | `10000`               | `1000000`             | Receipt files kept in `auditDir`               |
-| `maxAuditBytes`   | `268435456` (256 MiB) | `1073741824` (1 GiB)  | Total bytes of receipt files in `auditDir`     |
+| `maxAuditRecords` | `10000`               | `1000000`             | Receipt files in `auditDir`, without `archive` |
+| `maxAuditBytes`   | `268435456` (256 MiB) | `1073741824` (1 GiB)  | Total bytes of those receipt files             |
+
+The four core tools reject unrecognized argument names. This prevents a
+misspelled scope (`imageIds` for search, `imageId` for verify) or byte range
+(`start`/`end` for get) from silently falling back to a broader default.
+Documented optional arguments may still be omitted or set to `null`.
 
 A `knolo_search` `limit` above `maxHits` is lowered to `maxHits`. It is not
 an error. Without `limit`, a search returns up to `maxHits` hits. The query
@@ -314,13 +322,14 @@ An image file larger than `maxImageBytes` is `IMAGE_UNAVAILABLE`. At startup
 the process exits. When a rebuilt image grows past the limit, the next tool
 call that reloads it returns `IMAGE_UNAVAILABLE`.
 
-Receipt retention deletes receipts. Before each receipt is written, the
-server removes the oldest receipt files in `auditDir`, by modification time,
-until the new one fits under both `maxAuditRecords` and `maxAuditBytes`.
+Receipt retention archives receipts. It does not delete them. Before each
+receipt is written, the server moves the oldest receipt files in `auditDir`,
+by modification time, to `auditDir/archive` until the new one fits under both
+`maxAuditRecords` and `maxAuditBytes`. The archive has no limit of its own.
 Query receipts (`qr_`) and KAR, Cortex, and KITE evidence receipts (`er_`)
-share that one budget. A removed receipt can no longer be verified and
-returns `NOT_FOUND`. Copy receipts out of `auditDir` before they age out if
-they must stay verifiable. A single receipt larger than `maxAuditBytes`
+share that one budget. An archived receipt can still be verified. To delete
+archived receipts, run `knolo receipt journal prune`. After that they return
+`NOT_FOUND`. A single receipt larger than `maxAuditBytes`
 returns `AUDIT_UNAVAILABLE` and no result.
 
 Start it with `knolo-mcp --config /absolute/knolo-mcp.json` or
@@ -380,7 +389,7 @@ Claude Desktop, Claude Code, and Cursor:
   "mcpServers": {
     "knolo": {
       "command": "npx",
-      "args": ["-y", "@knolo/mcp@0.2.5", "--config", "/absolute/knolo-mcp.json"]
+      "args": ["-y", "@knolo/mcp@0.2.7", "--config", "/absolute/knolo-mcp.json"]
     }
   }
 }
@@ -397,13 +406,13 @@ startup.
 
 The Cursor plugin in
 [`plugins/cursor-knolo`](../../plugins/cursor-knolo) starts
-`npx -y @knolo/mcp@0.2.5 --config ${KNOLO_MCP_CONFIG}`.
+`npx -y @knolo/mcp@0.2.7 --config ${KNOLO_MCP_CONFIG}`.
 A missing config fails closed. The server does not listen on a port.
 
 Claude Code CLI:
 
 ```sh
-claude mcp add knolo -- npx -y @knolo/mcp@0.2.5 --config /absolute/knolo-mcp.json
+claude mcp add knolo -- npx -y @knolo/mcp@0.2.7 --config /absolute/knolo-mcp.json
 ```
 
 `claude mcp list` shows `knolo` and its connection state. Inside a session,
@@ -419,7 +428,7 @@ VS Code (`.vscode/mcp.json`):
       "command": "npx",
       "args": [
         "-y",
-        "@knolo/mcp@0.2.5",
+        "@knolo/mcp@0.2.7",
         "--config",
         "${workspaceFolder}/knolo-mcp.json"
       ]
@@ -430,8 +439,8 @@ VS Code (`.vscode/mcp.json`):
 
 Cline uses the same stdio server. The file hash, `knolo verify`, and the
 Cline settings block are in [llms-install.md](llms-install.md). The published
-server pin is `@knolo/mcp@0.2.5`. The CLI pin for `stateRoot` is
-`@knolo/cli@6.2.12`. Pins, the policy file, and the audit directory stay in
+server pin is `@knolo/mcp@0.2.7`. The CLI pin for `stateRoot` is
+`@knolo/cli@6.2.14`. Pins, the policy file, and the audit directory stay in
 the config.
 
 ```json
@@ -439,7 +448,7 @@ the config.
   "mcpServers": {
     "knolo": {
       "command": "npx",
-      "args": ["-y", "@knolo/mcp@0.2.5", "--config", "/absolute/knolo-mcp.json"]
+      "args": ["-y", "@knolo/mcp@0.2.7", "--config", "/absolute/knolo-mcp.json"]
     }
   }
 }
@@ -458,7 +467,7 @@ codex plugin marketplace add HiveForensics-AI/knolo-core
 ```
 
 The plugin is `codex-knolo`. It starts
-`npx -y @knolo/mcp@0.2.5 --config ${KNOLO_MCP_CONFIG}`. A missing
+`npx -y @knolo/mcp@0.2.7 --config ${KNOLO_MCP_CONFIG}`. A missing
 `KNOLO_MCP_CONFIG` fails closed. The server does not listen on a port.
 
 Continue loads this server from `.continue/mcpServers/knolo.yaml` or from
@@ -480,7 +489,7 @@ mcpServers:
     command: npx
     args:
       - '-y'
-      - '@knolo/mcp@0.2.5'
+      - '@knolo/mcp@0.2.7'
       - '--config'
       - /absolute/knolo-mcp.json
 ```
@@ -494,7 +503,7 @@ path of `knolo-mcp.json`. A missing or invalid config fails closed. The
 server does not listen on a port.
 
 ```sh
-opencode mcp add knolo -- npx -y @knolo/mcp@0.2.5 --config /absolute/knolo-mcp.json
+opencode mcp add knolo -- npx -y @knolo/mcp@0.2.7 --config /absolute/knolo-mcp.json
 ```
 
 Kilo Code loads this server from `mcp.servers.knolo` in `kilo.jsonc`. The
@@ -546,7 +555,7 @@ relative path fails closed. The server does not listen on a port.
 LibreChat loads this server from `mcpServers.knolo` in `librechat.yaml`.
 The sample is
 [`examples/librechat/librechat.yaml`](../../examples/librechat/librechat.yaml).
-It runs `npx -y @knolo/mcp@0.2.5` with `KNOLO_MCP_CONFIG` set to an absolute
+It runs `npx -y @knolo/mcp@0.2.7` with `KNOLO_MCP_CONFIG` set to an absolute
 path. A LibreChat stdio server starts once and is shared by every user.
 Docker needs `npx` in the API container and in-container absolute paths for
 the image and the config. A missing or relative path fails closed. The
@@ -555,14 +564,14 @@ server does not listen on a port.
 Open WebUI does not start this stdio server. [mcpo](https://github.com/open-webui/mcpo)
 0.0.22 does, and Open WebUI adds that bridge as an OpenAPI tool server.
 The sample is [`examples/open-webui`](../../examples/open-webui/README.md).
-It runs `npx -y @knolo/mcp@0.2.5 --config /absolute/knolo-mcp.json` behind
+It runs `npx -y @knolo/mcp@0.2.7 --config /absolute/knolo-mcp.json` behind
 `mcpo --host 127.0.0.1` with an API key. `@knolo/mcp` does not listen on a
 port. Docker needs in-container absolute paths for the image and the config.
 A missing or relative path fails closed.
 
 LobeHub can install this server from
 [`lhm.plugin.json`](../../lhm.plugin.json). The command is
-`npx -y @knolo/mcp@0.2.5 --config ${KNOLO_MCP_CONFIG}`.
+`npx -y @knolo/mcp@0.2.7 --config ${KNOLO_MCP_CONFIG}`.
 `KNOLO_MCP_CONFIG` is required. A missing config fails closed. The server
 does not listen on a port. Publishing the listing is a separate maintainer
 step.
@@ -582,7 +591,7 @@ Server not listed or not connected: run the configured command by hand to see
 stderr.
 
 ```sh
-npx -y @knolo/mcp@0.2.5 --config /absolute/knolo-mcp.json
+npx -y @knolo/mcp@0.2.7 --config /absolute/knolo-mcp.json
 ```
 
 A working server prints `knolo-mcp: serving stdio` and waits on stdin. Stop

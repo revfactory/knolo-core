@@ -147,6 +147,42 @@ test('V5 EQL filters scalar metadata and normalize AND order', () => {
   assert.equal(first.hits[0].kind, 'chunk');
 });
 
+test('V5 EQL boolean and null literals are case-insensitive', () => {
+  const image = createKnowledgeImageV5({
+    objects: [
+      { kind: 'chunk', bytes: new TextEncoder().encode('enabled'), meta: { flag: true } },
+      { kind: 'chunk', bytes: new TextEncoder().encode('disabled'), meta: { flag: false } },
+      { kind: 'chunk', bytes: new TextEncoder().encode('unset'), meta: { flag: null } },
+    ],
+  });
+  for (const [upper, lower, expected] of [
+    ['TRUE', 'true', 'enabled'],
+    ['FALSE', 'false', 'disabled'],
+    ['NULL', 'null', 'unset'],
+  ]) {
+    const upperResult = queryKnowledgeImageV5(image, `FROM chunk WHERE meta.flag = ${upper}`);
+    const lowerResult = queryKnowledgeImageV5(image, `FROM chunk WHERE meta.flag = ${lower}`);
+    assert.deepEqual(upperResult, lowerResult);
+    assert.equal(
+      new TextDecoder().decode(image.objects.find((object) => object.id === upperResult.hits[0].objectId).bytes),
+      expected
+    );
+  }
+});
+
+test('V5 EQL normalizes negative-zero metadata literals to zero', () => {
+  const plan = parseKnowledgeQueryV5('FROM chunk WHERE meta.rank = -0');
+  assert.equal(plan.filters[0]?.value, 0);
+  assert.equal(Object.is(plan.filters[0]?.value, -0), false);
+
+  const image = createKnowledgeImageV5({
+    objects: [{ kind: 'chunk', bytes: new TextEncoder().encode('ranked'), meta: { rank: 0 } }],
+  });
+  const zeroResult = queryKnowledgeImageV5(image, 'FROM chunk WHERE meta.rank = 0');
+  const negativeZeroResult = queryKnowledgeImageV5(image, 'FROM chunk WHERE meta.rank = -0');
+  assert.deepEqual(negativeZeroResult, zeroResult);
+});
+
 test('an executable plan object is validated before it runs', () => {
   const image = createKnowledgeImageV5({
     objects: [
@@ -450,6 +486,44 @@ test('textQuery matches whole words and leaves EQL substring search in id order'
   const replay = queryKnowledgeImageV5(image, whole.plan);
   assert.deepEqual(replay.hits, whole.hits);
   assert.equal(replay.resultRoot, whole.resultRoot);
+});
+
+function matchingTexts(texts, plan) {
+  const image = createKnowledgeImageV5({
+    objects: texts.map((text) => ({
+      kind: 'chunk',
+      bytes: new TextEncoder().encode(text),
+      meta: {},
+    })),
+  });
+  const result = queryKnowledgeImageV5(image, plan);
+  verifyKnowledgeQueryResultV5(image, result);
+  return result.hits.map((hit) => {
+    const object = image.objects.find((object) => object.id === hit.objectId);
+    return new TextDecoder().decode(object.bytes);
+  });
+}
+
+test('textQuery checks the full Unicode letter on either side of a word', () => {
+  const texts = [
+    '𠮷野家本店',
+    '野家本店𠮷',
+    '吉野家本店',
+    '野家本店吉',
+    '📍野家本店📍',
+    'x.野家本店.y',
+  ];
+  const hits = matchingTexts(texts, textPlan(['野家本店']));
+  assert.deepEqual(hits.sort(), ['x.野家本店.y', '📍野家本店📍']);
+  const substring = matchingTexts(texts, 'FROM chunk SEARCH "野家本店"');
+  assert.equal(substring.length, texts.length);
+});
+
+test('embedded phrases beside supplementary letters do not boost title rank', () => {
+  const body = 'annual refund𝑠 and annual refund𝑠\nannual refund';
+  const title = 'annual refund';
+  const plan = { ...textPlan([{ text: title, phrase: true }]), limit: 1 };
+  assert.deepEqual(matchingTexts([body, title], plan), [title]);
 });
 
 test('textQuery treats digits and underscores as word boundaries', () => {

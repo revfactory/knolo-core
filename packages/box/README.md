@@ -5,7 +5,7 @@ Image and starts the existing read-only `knolo-mcp` server as one process.
 It is a builder and a launcher. It does not proxy JSON-RPC, and it does not
 call a model.
 
-npm `latest` is `@knolo/box@0.1.3` and includes `export`. `@knolo/box@0.1.1` includes `ensure-fresh` and has no `export` command. From this repository, after the workspace build:
+npm `latest` is `@knolo/box@0.1.4` and includes `export`. `@knolo/box@0.1.1` includes `ensure-fresh` and has no `export` command. From this repository, after the workspace build:
 
 ```bash
 node packages/box/bin/knolo-box.mjs build
@@ -66,7 +66,11 @@ It watches every scope root recursively. After file events stop for `--debounce`
 
 Each attempt prints one JSON line on stdout: `at`, `ok`, `scopes`, and `reason` when it failed. Logs go to stderr. The attempt is also written to `auto-rebuild.json`, so `knolo-box status` shows it as `lastAutoRebuild` when `autoRebuild` is on, and a hook inside the 2 second interval does not rebuild the same change again. A failed rebuild, such as a private-key header in kept text, leaves the previous images and pins in place and the watch keeps running. The next clean edit rebuilds. `SIGINT` or `SIGTERM` stops the watch with exit code 0.
 
-`knolo-box verify` checks every pinned image against `pins.json` and writes nothing. It never rebuilds, even when `autoRebuild` is on, so a failed check leaves the files as they were. It prints `ok`, `strict`, and each scope's `stateRoot`, `builtAt`, `pinMatches`, and `stale`, plus a `reason` when the check fails. It exits 1 when no image is pinned or when any image does not match its pin. Stale sources still exit 0, because the pinned image is intact. `--strict` also exits 1 when any scope is stale, including a scope that had no image at the last build and now has text. A host schedule or CI step can run it after a copy or a mount:
+`knolo-box verify` checks every pinned image against `pins.json` and writes nothing. It never rebuilds, even when `autoRebuild` is on, so a failed check leaves the files as they were. It prints `ok`, `strict`, and each scope's `stateRoot`, `builtAt`, `pinMatches`, and `stale`, plus a `reason` when the check fails. It exits 1 when no image is pinned or when any image does not match its pin. Stale sources still exit 0, because the pinned image is intact. `--strict` also exits 1 when any scope is stale, including a scope that had no image at the last build and now has text.
+
+After a full `--strict` source check, `staleScopes` lists every stale scope, including scopes without a pinned image. The order is `files`, `skills`, `memory`, `transcripts`. An empty list means the sources are fresh. The field is absent in plain verification and when missing or mismatched pins stop the check early.
+
+A host schedule or CI step can run the check after a copy or a mount.
 
 ```bash
 knolo-box verify --strict || echo "box image changed or out of date"
@@ -95,6 +99,10 @@ that output, and preserve a copy of the output directory. If publication was
 interrupted, restore the `.prev` files over their corresponding live files;
 they are the backups from the interrupted build. Remove leftover `.next` files
 and the empty `.build.lock` directory only while all writers remain stopped.
+Staging files are created exclusively; a pre-existing `.next` entry blocks
+the build without overwriting or following it. This includes ordinary files
+left over from an earlier interruption. Previously installed artifacts are
+unchanged when staging fails. Use the recovery procedure above before retrying.
 Verify image hashes against `pins.json` and the MCP mount pins before serving
 the recovered files. If they cannot be verified, build into a new empty output
 directory and use its generated MCP config. Restart writers after recovery.
@@ -131,6 +139,6 @@ Grok Build can install the skill and the MCP server with `--trust`:
 grok plugin install HiveForensics-AI/knolo-core#plugins/knolo-box --trust
 ```
 
-The plugin command is `npx -y @knolo/box@0.1.3 mcp`. npm `latest` is `0.1.3`. See [the box doc](../../docs/box/README.md), [the plugin README](../../plugins/knolo-box/README.md), and [Share a box image and mount it](../../docs/guides/pack-share-mount.md).
+The plugin command is `npx -y @knolo/box@0.1.4 mcp`. npm `latest` is `0.1.4`. See [the box doc](../../docs/box/README.md), [the plugin README](../../plugins/knolo-box/README.md), and [Share a box image and mount it](../../docs/guides/pack-share-mount.md).
 
 Repository code stays on [@knolo/code](../code/README.md). This package does not index `.ts`, `.js`, or `.py` trees.
