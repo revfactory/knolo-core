@@ -44,6 +44,28 @@ export type {
   KnowledgePublishReportV5,
   KnowledgePublishSecretRuleV5,
 } from './knowledge_publish_check_v5.js';
+export {
+  KNOWLEDGE_FRESHNESS_RECEIPT_VERSION,
+  checkKnowledgeFreshnessEntriesV1,
+  checkKnowledgeImageFreshnessV5,
+  extractFreshnessMetadataFromText,
+  parseIsoCalendarDate,
+  verifyKnowledgeFreshnessReceiptV1,
+} from './knowledge_freshness_v5.js';
+export type {
+  ExtractedFreshnessMetadataV1,
+  KnowledgeFreshnessCheckOptionsV1,
+  KnowledgeFreshnessEntryInputV1,
+  KnowledgeFreshnessEntryReportV1,
+  KnowledgeFreshnessFindingCodeV1,
+  KnowledgeFreshnessFindingV1,
+  KnowledgeFreshnessPackPinV1,
+  KnowledgeFreshnessPolicyV1,
+  KnowledgeFreshnessReceiptV1,
+  KnowledgeFreshnessStatusV1,
+  KnowledgeFreshnessSummaryV1,
+  KnowledgeFreshnessVerificationV1,
+} from './knowledge_freshness_v5.js';
 export type {
   CompressKnowledgeImageV5Options,
   KnowledgeImageReaderV5,
@@ -255,10 +277,13 @@ export {
   KNOLO_MCP_EVIDENCE_RECEIPT_VERSION,
   KNOLO_RECEIPT_BUNDLE_VERSION,
   OPENCLAW_KNOLO_QUERY_RECEIPT_VERSION,
+  commitReceiptCallerField,
+  redactKnoloReceiptBundleV1,
   verifyKnoloReceiptBundleV1,
 } from './receipt_bundle.js';
 export type {
   KnoloReceiptBundleReportV1,
+  KnoloReceiptBundleVerifyOptionsV1,
   KnoloReceiptBundleV1,
 } from './receipt_bundle.js';
 export { makeContextPatch } from './patch.js';
@@ -431,6 +456,9 @@ export {
   startKnowledgeRunV1,
   verifyKnowledgeRunV1,
   knowledgeRunInputRootV1,
+  knowledgeRunToolValueDigestV1,
+  recordKnowledgeRunToolCallV1,
+  recordKnowledgeRunToolResultV1,
 } from './knowledge_run_v5.js';
 export { executeKnowledgeAgentRunV1 } from './knowledge_agent_runtime_v5.js';
 export type {
