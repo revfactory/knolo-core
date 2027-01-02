@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { parseMarkdownReferenceLinks } from './markdown-reference-links.mjs';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -42,9 +43,69 @@ function collectMarkdownFiles(directory) {
 function headingSlugs(markdown) {
   const slugs = new Set();
   const counts = new Map();
+  const headings = [];
   const headingPattern = /^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$/gm;
   for (const match of markdown.matchAll(headingPattern)) {
-    const heading = match[1]
+    headings.push({ index: match.index, text: match[1] });
+  }
+
+  const lines = markdown.split(/\r?\n/);
+  const offsets = [];
+  let offset = 0;
+  for (const line of lines) {
+    offsets.push(offset);
+    offset += line.length + 1;
+  }
+
+  // Setext underlines turn the preceding paragraph into a heading. Ignore
+  // underlines in fenced code and block structures, where they are not headings.
+  let fence = null;
+  const outsideFences = lines.map((line) => {
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fence) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === fence.character &&
+        fenceMatch[1].length >= fence.length &&
+        line.trim() === fenceMatch[1]
+      )
+        fence = null;
+      return false;
+    }
+    if (fenceMatch) {
+      fence = { character: fenceMatch[1][0], length: fenceMatch[1].length };
+      return false;
+    }
+    return true;
+  });
+
+  for (let index = 1; index < lines.length; index++) {
+    if (!outsideFences[index] || !/^ {0,3}(?:=+|-+)[ \t]*$/.test(lines[index]))
+      continue;
+
+    let start = index - 1;
+    if (!outsideFences[start] || !lines[start].trim()) continue;
+    while (start > 0 && outsideFences[start - 1] && lines[start - 1].trim()) {
+      start--;
+    }
+    const paragraph = lines.slice(start, index);
+    if (
+      paragraph.some(
+        (line) =>
+          /^(?: {4,}|\t)/.test(line) ||
+          /^ {0,3}(?:#{1,6}\s|>|(?:[-+*]|\d+[.)])\s|\*\*\*|___)/.test(line)
+      )
+    )
+      continue;
+    headings.push({
+      index: offsets[start],
+      text: paragraph.map((line) => line.trim()).join(' '),
+    });
+  }
+
+  headings.sort((left, right) => left.index - right.index);
+  for (const { text: rawHeading } of headings) {
+    const heading = rawHeading
       .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
       .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
       .replace(/[`*_~]/g, '')
@@ -78,11 +139,24 @@ for (const filename of markdownFiles) {
   const sourceRelative = path.relative(root, filename);
   const sourceSlugs = headingSlugs(markdown);
 
+  const targets = [];
   for (const match of markdown.matchAll(linkPattern)) {
     if (match[1] === '!') continue;
     const rawTarget = match[2].startsWith('<')
       ? match[2].slice(1, -1)
       : match[2];
+    targets.push(rawTarget);
+  }
+
+  const references = parseMarkdownReferenceLinks(markdown);
+  for (const missing of references.missing) {
+    failures.push(
+      `${sourceRelative}: missing reference definition [${missing.label}][${missing.reference}]`
+    );
+  }
+  targets.push(...references.links.map(({ target }) => target));
+
+  for (const rawTarget of targets) {
     if (isExternalTarget(rawTarget)) continue;
 
     const [rawPath, rawFragment] = rawTarget.split('#', 2);
