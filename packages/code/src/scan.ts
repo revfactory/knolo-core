@@ -423,10 +423,152 @@ function isFunctionLike(node: ts.Node): node is ts.FunctionLikeDeclaration {
   );
 }
 
+// A line at column zero may still be a docstring example or an argument
+// inside a call. Return whether the statement continues on the next line.
+function trackPythonLine(
+  line: string,
+  state: { quote: string; depth: number; multiple?: boolean }
+): boolean {
+  let { quote } = state;
+  let continued = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\') {
+        if (i + 1 === line.length) {
+          state.quote = quote;
+          return true;
+        }
+        i += 1;
+      } else if (line.startsWith(quote, i)) {
+        i += quote.length - 1;
+        quote = '';
+      }
+    } else if (ch === '#') {
+      break;
+    } else if (ch === ';' && state.depth === 0) {
+      state.multiple = true;
+    } else if (ch === '\\' && i + 1 === line.length) {
+      continued = true;
+    } else if (ch === '"' || ch === "'") {
+      quote = line.startsWith(ch.repeat(3), i) ? ch.repeat(3) : ch;
+      i += quote.length - 1;
+    } else if (ch === '(' || ch === '[' || ch === '{') {
+      state.depth += 1;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      state.depth = Math.max(0, state.depth - 1);
+    }
+  }
+  state.quote = quote.length === 3 ? quote : '';
+  return continued || state.depth > 0 || state.quote !== '';
+}
+
+// Accept single-line types such as Final[tuple[str, ...]]. Do not read an
+// equals sign inside a comment, a call or an unfinished type as an assignment.
+function isExportAnnotation(text: string): boolean {
+  if (!/^:[ \t]*[A-Za-z_][\w. \t|,\[\]]*$/u.test(text)) return false;
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === '[') depth += 1;
+    if (ch === ']') depth -= 1;
+    if (depth < 0 || (depth === 0 && ch === ',')) return false;
+  }
+  return depth === 0;
+}
+
+// Only accept literal module-level lists and tuples of quoted identifiers.
+// Keep the source for expansion, but omit comments from the outline.
+function pythonExports(
+  filePath: string,
+  lines: string[],
+  index: number
+): CodeChunk | undefined {
+  const match = /^__all__([^=]*)=[ \t]*(\[|\(|(?=['"]))/u.exec(
+    lines[index] ?? ''
+  );
+  if (!match) return;
+  const annotation = match[1].trim();
+  if (annotation && !isExportAnnotation(annotation)) return;
+  // For an unparenthesized tuple the match stops before the first quote.
+  const open = match[2];
+  const close = open === '[' ? ']' : open === '(' ? ')' : '';
+  const parts: string[] = [];
+  for (let i = index; i < lines.length; i += 1) {
+    const line = (lines[i] ?? '').slice(i === index ? match[0].length : 0);
+    const part = line.split('#', 1)[0]?.trim() ?? '';
+    const done = !open || part.endsWith(close);
+    const value = open && done ? part.slice(0, -1) : part;
+    if (/[^ \t\w,'"]/u.test(value)) return;
+    parts.push(value);
+    if (!done) continue;
+    const items = parts.join(' ').trim();
+    const names = items ? items.split(',').map((name) => name.trim()) : [];
+    // The comma makes a single name a tuple, with or without parentheses.
+    if (open !== '[' && items && !items.includes(',')) return;
+    if (names.at(-1) === '') names.pop();
+    const literal = /^(['"])[A-Za-z_]\w*\1$/u;
+    if (!names.every((name) => literal.test(name))) return;
+    const comma = open !== '[' && names.length === 1 ? ',' : '';
+    return {
+      id: chunkId(filePath, index + 1, i + 1, 'export', 'exports'),
+      path: filePath,
+      start: index + 1,
+      end: i + 1,
+      kind: 'export',
+      name: 'exports',
+      text: lines
+        .slice(index, i + 1)
+        .join('\n')
+        .trim(),
+      signature: `__all__ = ${open}${names.join(', ')}${comma}${close}`,
+    };
+  }
+}
+
+// Only explicit aliases have a recognizable header without resolving names.
+function pythonTypeAlias(
+  filePath: string,
+  lines: string[],
+  index: number
+): CodeChunk | undefined {
+  const line = lines[index];
+  const match =
+    /^type[ \t]+([A-Za-z_]\w*)(?:[ \t]*\[[^#]*?\])?[ \t]*=(?!=)/u.exec(line) ??
+    /^([A-Za-z_]\w*)[ \t]*:[ \t]*(?:(?:typing|typing_extensions)\.)?TypeAlias[ \t]*=(?!=)/u.exec(
+      line
+    );
+  if (!match || /^[ \t]*(?:#|$)/u.test(line.slice(match[0].length))) return;
+
+  const state = { quote: '', depth: 0, multiple: false };
+  for (let i = index; i < lines.length; i += 1) {
+    if (trackPythonLine(lines[i], state)) continue;
+    // A line range cannot cite just one of two statements on the same line.
+    if (state.multiple) return;
+    // The match already restricts the name to the heading alphabet.
+    const name = match[1].slice(0, 64);
+    return {
+      id: chunkId(filePath, index + 1, i + 1, 'export', name),
+      path: filePath,
+      start: index + 1,
+      end: i + 1,
+      kind: 'export',
+      name,
+      text: lines
+        .slice(index, i + 1)
+        .join('\n')
+        .trim(),
+      signature: match[0].slice(0, -1).trimEnd(),
+    };
+  }
+}
+
 function scanPython(filePath: string, text: string): CodeChunk[] {
   const lines = text.split(/\r?\n/u);
   const chunks: CodeChunk[] = [];
   const classIndents: number[] = [];
+  const hasAliases = text.includes('TypeAlias') || /^type[ \t]/mu.test(text);
+  const hasExports = text.includes('__all__') || hasAliases;
+  const state = { quote: '', depth: 0 };
   let index = 0;
   while (index < lines.length) {
     const line = lines[index] ?? '';
@@ -440,6 +582,19 @@ function scanPython(filePath: string, text: string): CodeChunk[] {
       indent <= (classIndents[classIndents.length - 1] ?? -1)
     ) {
       classIndents.pop();
+    }
+    if (hasExports) {
+      if (!state.quote && state.depth === 0 && indent === 0) {
+        const exports =
+          pythonExports(filePath, lines, index) ??
+          (hasAliases ? pythonTypeAlias(filePath, lines, index) : undefined);
+        if (exports) {
+          chunks.push(exports);
+          index = exports.end;
+          continue;
+        }
+      }
+      trackPythonLine(line, state);
     }
     const matched = /^([ \t]*)(?:async\s+)?def\s+([A-Za-z_]\w*)\b/u.exec(line);
     const classMatched = /^([ \t]*)class\s+([A-Za-z_]\w*)\b/u.exec(line);
